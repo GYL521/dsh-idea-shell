@@ -6,10 +6,10 @@ disable included in its own bundle patch.
 
 ## 1. Create the GitHub repository
 
-Create a **public** repository named `dsh-idea-shell` under `guoyunlong`
+Create a **public** repository named `dsh-idea-shell` under `GYL521`
 (no README, no .gitignore — this folder already has both):
 
-- https://github.com/new?owner=guoyunlong&name=dsh-idea-shell
+- https://github.com/new?owner=GYL521&name=dsh-idea-shell
 
 Then add the repository topic `dsh-plugin` (repo page → About → gear → Topics).
 
@@ -17,7 +17,7 @@ Push this folder:
 
 ```powershell
 cd publish\dsh-idea-shell
-git remote add origin https://github.com/guoyunlong/dsh-idea-shell.git
+git remote add origin https://github.com/GYL521/dsh-idea-shell.git
 git push -u origin main
 git push origin v0.1.0
 ```
@@ -51,7 +51,7 @@ If you prefer GitHub-only installs, create release `v0.1.0` and attach
 `dsh-idea-shell-0.1.0.tgz`. The listing can then use:
 
 ```yaml
-tarball: https://github.com/guoyunlong/dsh-idea-shell/releases/download/v0.1.0/dsh-idea-shell-0.1.0.tgz
+tarball: https://github.com/GYL521/dsh-idea-shell/releases/download/v0.1.0/dsh-idea-shell-0.1.0.tgz
 ```
 
 Keep the asset name version-free if you use `releases/latest/download/...`.
@@ -59,14 +59,14 @@ Keep the asset name version-free if you use `releases/latest/download/...`.
 ## 4. Submit the catalog entry
 
 Fork https://github.com/awesome-dsh-plugin/awesome-dsh-plugin, add
-`data/plugins/guoyunlong__dsh-idea-shell.yml` with the content in
+`data/plugins/GYL521__dsh-idea-shell.yml` with the content in
 `../awesome-entry.yml`, and open a PR. Do not edit the generated READMEs.
 
 The entry:
 
 ```yaml
-url: https://github.com/guoyunlong/dsh-idea-shell
-name: guoyunlong/dsh-idea-shell
+url: https://github.com/GYL521/dsh-idea-shell
+name: GYL521/dsh-idea-shell
 category: ui
 description:
   en: An IDE-style shell with a file tree, editable file preview, Markdown rendering, Git status, and session tabs.

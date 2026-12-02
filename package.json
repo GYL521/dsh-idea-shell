@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/guoyunlong/dsh-idea-shell.git"
+    "url": "git+https://github.com/GYL521/dsh-idea-shell.git"
   },
-  "homepage": "https://github.com/guoyunlong/dsh-idea-shell#readme",
+  "homepage": "https://github.com/GYL521/dsh-idea-shell#readme",
   "bugs": {
-    "url": "https://github.com/guoyunlong/dsh-idea-shell/issues"
+    "url": "https://github.com/GYL521/dsh-idea-shell/issues"
   },
   "keywords": [
     "deepseek",
