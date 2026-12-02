@@ -1,0 +1,4385 @@
+/**
+ * dsh-idea-shell — an IDEA-style three-pane shell for the DSH Web GUI.
+ *
+ *   ┌───────────────────────────┬──────────────────────────────────────┐
+ *   │ workspace file tree       │ editor (view / edit / md preview)    │
+ *   ├───────────────────────────┴──────────────────────────────────────┤
+ *   │ conversation (message list + composer)                           │
+ *   └──────────────────────────────────────────────────────────────────┘
+ *
+ * The center pane is a real editor: a highlighted read view, a plain-text
+ * editing surface with line numbers and tab/indent behaviour, save through the
+ * Host write route, and a self-contained Markdown renderer (preview / edit /
+ * split) for .md documents. Typography follows the conversation's
+ * `--dsh-content-font-size`, so the pane always matches the chat text size.
+ *
+ * It owns the 'root' slot: the shipped ui-layout row must be disabled for this
+ * plugin, because a single slot has one occupant and the shipped frame already
+ * declares the 'sidebar' / 'main' / 'rightbar' / 'shell.*' seats. This entry
+ * re-declares the same six seats so every shipped panel (conversation, sidebar,
+ * right sidebar) keeps working, and it re-implements the two services
+ * ui-layout used to own: `ctx.layout` and the theme presenter.
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-idea-shell',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const {
+      useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore,
+    } = React
+
+    const LEFT_DEFAULT = 268
+    const LEFT_MIN = 180
+    const LEFT_MAX = 560
+    const LEFT_RAIL = 30
+    const DOCK_MIN = 190
+    const TOP_MIN = 150
+    const DOCK_RATIO = 0.44
+    const NAV_DEFAULT = 260
+    const NAV_MIN = 200
+    const NAV_MAX = 460
+    const NAV_RAIL = 30
+    const READ_LIMIT = 1500
+    const READ_PAGE_LINES = 2000
+    const STORAGE_KEY = 'dsh.idea-shell.layout.v3'
+    const FONT_KEY = 'dsh.idea-shell.fontSize.v1'
+    const WRAP_KEY = 'dsh.idea-shell.wrap.v1'
+    const MD_MODE_KEY = 'dsh.idea-shell.mdMode.v1'
+    const CODE_MODE_KEY = 'dsh.idea-shell.codeMode.v1'
+    const EXPLORER_VIEW_KEY = 'dsh.idea-shell.explorerView.v1'
+    const TAB_ORDER_KEY = 'dsh.idea-shell.tabs.v1'
+    const TAB_CLOSED_KEY = 'dsh.idea-shell.tabsClosed.v1'
+    // Kept from the old separate eye-care bundle so an existing on/off choice
+    // survives the merge.
+    const EYE_KEY = 'dsh.eye-care.enabled'
+    const FONT_MIN_OFFSET = -4
+    const FONT_MAX_OFFSET = 14
+    /** Editing loads the file whole; past these caps the pane stays a paged preview. */
+    const EDITOR_MAX_CHARS = 2_000_000
+    const EDITOR_MAX_PAGES = 60
+    const HIGHLIGHT_MAX_CHARS = 300_000
+
+    const ROOT = '.'
+
+    const COPY = {
+      files: '资源管理器',
+      preview: '文件预览',
+      chat: '对话',
+      empty: '从左侧选择一个文件以查看内容',
+      emptyHint: '支持查看与编辑 · Markdown 可直接预览 · 字号跟随对话',
+      emptyFile: '（空文件）',
+      noWorkspace: '当前会话还没有工作区',
+      loading: '加载中…',
+      loadError: '读取失败',
+      emptyDir: '（空目录）',
+      truncated: '（列表已截断）',
+      more: '加载更多',
+      refresh: '重新加载文件',
+      sessions: '会话',
+      sessionList: '会话与会话列表',
+      nav: '导航',
+      collapseNav: '收起导航侧边栏',
+      expandNav: '展开导航侧边栏',
+      collapseTree: '收起文件树',
+      expandTree: '展开文件树',
+      collapseDock: '收起对话',
+      expandDock: '展开对话',
+      close: '关闭',
+      unnamed: '未命名会话',
+      edit: '编辑',
+      readonly: '只读',
+      save: '保存 (Ctrl+S)',
+      saving: '保存中…',
+      saved: '已保存',
+      unsaved: '未保存',
+      fontSmaller: '缩小字号',
+      fontLarger: '放大字号',
+      fontReset: '恢复为对话字号',
+      wrapOn: '自动换行：开',
+      wrapOff: '自动换行：关',
+      readonlyLarge: '文件超出编辑上限，仅以只读方式分页预览',
+      discard: '有未保存的修改，确定放弃吗？',
+      modePreview: '预览',
+      modeEdit: '编辑',
+      modeSplit: '分栏',
+      modeRead: '源码',
+      notText: '这不是可编辑的文本文件',
+      notTextHint: '图片与二进制文件暂不支持在此编辑。',
+      binary: '二进制文件',
+      readFailed: '无法读取该文件',
+      saveFailed: '保存失败',
+      retry: '重试',
+      copied: '已复制',
+      copy: '复制代码',
+      chars: '字符',
+      line: '行',
+      col: '列',
+      utf8: 'UTF-8',
+      lf: 'LF',
+      linesUnit: '行',
+      splitHint: '编辑 / 预览',
+      git: '版本控制',
+      gitClean: '工作区干净，没有待提交的更改',
+      gitNotRepo: '当前工作区不是 Git 仓库',
+      gitNoGit: '未找到 git 命令，无法读取版本状态',
+      gitError: '无法读取 Git 状态',
+      gitStaged: '已暂存',
+      gitChanges: '更改',
+      gitUntracked: '未跟踪',
+      gitConflicts: '冲突',
+      gitAhead: '领先',
+      gitBehind: '落后',
+      gitDetached: '游离 HEAD',
+      gitOutside: '位于当前工作目录之外，无法在中间编辑器打开',
+      gitDeleted: '文件已删除',
+      gitOpen: '在编辑器中打开',
+      gitViewDiff: '查看该文件的变更',
+      modeDiff: '变更',
+      diffLoading: '正在读取变更…',
+      diffEmpty: '该文件没有未提交的变更',
+      diffFailed: '无法读取变更',
+      diffUntracked: '新文件',
+      diffNoRepo: '当前工作区不是 Git 仓库，无法显示变更',
+      diffBinary: '二进制文件无法显示差异',
+      diffTooLarge: '文件过大，无法显示差异',
+      diffStaged: '已暂存',
+      diffJump: '在编辑器中编辑此处',
+      diffJumpHint: '点击任意一行，跳到编辑器中的对应位置继续编辑',
+      diffBranch: '当前分支',
+      diffTruncated: '变更过长，仅显示前面一部分',
+      diffOutside: '该文件不在 Git 仓库内',
+      resizeTree: '拖动调整宽度（双击恢复默认）',
+      resizeNav: '拖动调整宽度（双击恢复默认）',
+      tabsAria: '会话标签',
+      tabDelete: '从标签栏移除（会话仍保留在工作区）',
+      tabDone: '任务已完成，点击查看',
+      tabRunning: '任务进行中',
+      fileTabsAria: '打开的文件',
+      fileTabClose: '关闭文件',
+      fileTabPreview: '预览：下一次单击打开的文件会替换它',
+      fileTabPin: '已固定：双击打开，不会被预览替换',
+      navMore: '更多',
+      navMoreTitle: '更多入口：新会话、插件、自动化任务',
+      pluginPanel: '插件',
+      schedulePanel: '自动化任务',
+      newSession: '新会话',
+      backToChat: '对话',
+      noEntries: '暂无可用的入口',
+      eyeOn: '护眼 · 开',
+      eyeOff: '护眼',
+      eyeOnHint: '护眼滤镜已开启，点击关闭',
+      eyeOffHint: '开启护眼滤镜，降低画面蓝光',
+    }
+
+    const EXT_INFO = {
+      md: ['MD', 'markdown', 'Markdown'],
+      markdown: ['MD', 'markdown', 'Markdown'],
+      mdx: ['MDX', 'markdown', 'MDX'],
+      js: ['JS', 'javascript', 'JavaScript'],
+      mjs: ['JS', 'javascript', 'JavaScript'],
+      cjs: ['JS', 'javascript', 'JavaScript'],
+      jsx: ['JSX', 'javascript', 'JavaScript'],
+      ts: ['TS', 'typescript', 'TypeScript'],
+      tsx: ['TSX', 'typescript', 'TypeScript'],
+      mts: ['TS', 'typescript', 'TypeScript'],
+      cts: ['TS', 'typescript', 'TypeScript'],
+      json: ['JSON', 'json', 'JSON'],
+      jsonc: ['JSON', 'json', 'JSON'],
+      css: ['CSS', 'css', 'CSS'],
+      scss: ['SCSS', 'css', 'SCSS'],
+      less: ['LESS', 'css', 'Less'],
+      html: ['HTML', 'html', 'HTML'],
+      htm: ['HTML', 'html', 'HTML'],
+      xml: ['XML', 'markup', 'XML'],
+      svg: ['SVG', 'markup', 'SVG'],
+      vue: ['VUE', 'html', 'Vue'],
+      py: ['PY', 'python', 'Python'],
+      java: ['JAVA', 'java', 'Java'],
+      go: ['GO', 'go', 'Go'],
+      rs: ['RS', 'rust', 'Rust'],
+      c: ['C', 'c', 'C'],
+      h: ['H', 'c', 'C'],
+      cpp: ['C++', 'cpp', 'C++'],
+      hpp: ['H++', 'cpp', 'C++'],
+      cc: ['C++', 'cpp', 'C++'],
+      cs: ['C#', 'csharp', 'C#'],
+      kt: ['KT', 'kotlin', 'Kotlin'],
+      rb: ['RB', 'ruby', 'Ruby'],
+      php: ['PHP', 'php', 'PHP'],
+      sql: ['SQL', 'sql', 'SQL'],
+      sh: ['SH', 'shell', 'Shell'],
+      bash: ['SH', 'shell', 'Shell'],
+      zsh: ['SH', 'shell', 'Shell'],
+      ps1: ['PS1', 'powershell', 'PowerShell'],
+      yml: ['YML', 'yaml', 'YAML'],
+      yaml: ['YML', 'yaml', 'YAML'],
+      toml: ['TOML', 'toml', 'TOML'],
+      ini: ['INI', 'ini', 'INI'],
+      conf: ['CONF', 'ini', 'Config'],
+      properties: ['PROP', 'ini', 'Properties'],
+      txt: ['TXT', 'text', '纯文本'],
+      log: ['LOG', 'text', '日志'],
+      csv: ['CSV', 'text', 'CSV'],
+      gitignore: ['GIT', 'text', 'Git Ignore'],
+      env: ['ENV', 'text', 'Env'],
+    }
+
+    const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'tif', 'tiff'])
+    // Formats the shipped right-hand preview renders but this text editor
+    // cannot; their session links keep going to the read-only preview column.
+    const BINARY_PREVIEW_EXTS = new Set([
+      'pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'odt', 'ods', 'odp',
+      'zip', 'rar', '7z', 'gz', 'tgz', 'tar', 'bz2', 'xz',
+      'exe', 'dll', 'so', 'dylib', 'bin', 'class', 'jar', 'wasm',
+      'mp3', 'wav', 'ogg', 'flac', 'mp4', 'webm', 'mov', 'avi', 'mkv',
+      'woff', 'woff2', 'ttf', 'otf', 'eot',
+    ])
+
+    function extensionOf(path) {
+      const name = String(path ?? '').split('/').pop() ?? ''
+      if (name.startsWith('.') && name.indexOf('.', 1) === -1) return name.slice(1).toLowerCase()
+      const dot = name.lastIndexOf('.')
+      if (dot <= 0) return ''
+      return name.slice(dot + 1).toLowerCase()
+    }
+
+    function fileKind(path) {
+      const ext = extensionOf(path)
+      const info = EXT_INFO[ext]
+      const name = String(path ?? '').split('/').pop() ?? ''
+      if (info) {
+        return {
+          ext,
+          badge: info[0],
+          language: info[1],
+          label: info[2],
+          markdown: ext === 'md' || ext === 'markdown' || ext === 'mdx',
+          image: IMAGE_EXTS.has(ext),
+        }
+      }
+      if (IMAGE_EXTS.has(ext)) {
+        return { ext, badge: ext.slice(0, 4).toUpperCase(), language: 'binary', label: '图片', markdown: false, image: true }
+      }
+      return {
+        ext,
+        badge: (ext || 'FILE').slice(0, 4).toUpperCase(),
+        language: 'text',
+        label: '纯文本',
+        markdown: false,
+        image: false,
+      }
+    }
+
+    /* ── syntax highlighting ─────────────────────────────────────────── */
+
+    const KEYWORDS = {
+      javascript: new Set(('const let var function return if else for while do switch case break continue new class extends super this typeof instanceof in of try catch finally throw async await import from export default yield delete void static get set null true false undefined NaN').split(' ')),
+      typescript: new Set(('const let var function return if else for while do switch case break continue new throws class extends super this typeof instanceof in of try catch finally throw async await import from export default yield delete void static get set null true false undefined interface type enum implements public private protected readonly declare namespace as keyof infer satisfies abstract').split(' ')),
+      python: new Set(('def class return if elif else for while in not and or is None True False import from as pass break continue with try except finally raise lambda yield global nonlocal assert del async await match case self').split(' ')),
+      java: new Set(('public private protected class interface extends implements new return if else for while do switch case break continue try catch finally throw throws static final void int long double float boolean char byte short String System out println this super import package abstract synchronized volatile transient native enum record').split(' ')),
+      c: new Set(('int long double float char void unsigned signed short const static struct union enum typedef if else for while do switch case break continue return sizeof extern register volatile goto inline').split(' ')),
+      cpp: new Set(('int long double float char void unsigned signed short const static struct union enum typedef class public private protected namespace using template typename virtual override final new delete return if else for while do switch case break continue try catch throw auto nullptr true false this sizeof').split(' ')),
+      csharp: new Set(('public private protected internal class interface struct enum new return if else for foreach while do switch case break continue try catch finally throw static readonly const void int long double float bool string var using namespace async await true false null this base').split(' ')),
+      go: new Set(('package import func type struct interface map chan var const return if else for range switch case default break continue go defer select nil true false int int64 float64 string bool byte rune').split(' ')),
+      rust: new Set(('fn let mut pub use mod struct enum trait impl for in if else while loop match return self Self where async await move ref dyn crate super true false None Some Ok Err Result Option').split(' ')),
+      ruby: new Set(('def class module end if elsif else unless while until for in do return yield begin rescue ensure raise self nil true false and or not require require_relative attr_accessor lambda proc puts').split(' ')),
+      php: new Set(('function class public private protected static return if else elseif foreach for while do switch case break continue new try catch finally throw echo print namespace use require include true false null array string int float bool').split(' ')),
+      kotlin: new Set(('fun val var class object interface data enum when if else for while do return try catch finally throw import package public private protected internal override open abstract companion this super true false null is as in by').split(' ')),
+      sql: new Set(('select from where join left right inner outer on group by order having limit offset insert into values update set delete create table alter drop index view as and or not null is like in between distinct union all case when then else end asc desc').split(' ')),
+      shell: new Set(('if then else elif fi for while do done case esac function return exit export local readonly unset shift source alias echo printf cd pwd set test true false').split(' ')),
+      powershell: new Set(('function param if else elseif foreach for while do switch return try catch finally throw class enum new process begin end filter true false null').split(' ')),
+      yaml: new Set(('true false null yes no on off').split(' ')),
+      toml: new Set(('true false').split(' ')),
+      json: new Set(('true false null').split(' ')),
+      css: new Set([]),
+      markup: new Set([]),
+      mermaid: new Set(('graph flowchart sequenceDiagram classDiagram stateDiagram erDiagram gantt pie journey subgraph end click style classDef linkStyle').split(' ')),
+    }
+
+    const LINE_COMMENT = new Set(['python', 'shell', 'powershell', 'yaml', 'toml', 'ruby', 'mermaid'])
+
+    function classifyWord(word, language, nextText) {
+      const keywords = KEYWORDS[language]
+      if (keywords && keywords.has(word)) return 'tok-k'
+      if (/^\s*\(/.test(nextText) && !/^(if|for|while|switch|catch|with|return|typeof|sizeof)$/.test(word)) return 'tok-f'
+      if (/^[A-Z][A-Za-z0-9_]{1,}$/.test(word)
+        && ['javascript', 'typescript', 'java', 'c', 'cpp', 'csharp', 'rust', 'go'].includes(language)) return 'tok-t'
+      return ''
+    }
+
+    function scanCodeLine(line, language, state) {
+      const tokens = []
+      const push = (text, cls) => {
+        if (text !== '') tokens.push({ t: text, c: cls || '' })
+      }
+      let index = 0
+      const lineComment = LINE_COMMENT.has(language) ? '#' : (language === 'markup' ? null : '//')
+      while (index < line.length) {
+        if (state.blockComment) {
+          const end = line.indexOf('*/', index)
+          if (end === -1) {
+            push(line.slice(index), 'tok-c')
+            return tokens
+          }
+          push(line.slice(index, end + 2), 'tok-c')
+          index = end + 2
+          state.blockComment = false
+          continue
+        }
+        if (state.triple) {
+          const end = line.indexOf(state.triple, index)
+          if (end === -1) {
+            push(line.slice(index), 'tok-s')
+            return tokens
+          }
+          push(line.slice(index, end + state.triple.length), 'tok-s')
+          index = end + state.triple.length
+          state.triple = null
+          continue
+        }
+        const ch = line[index]
+        if (lineComment && line.startsWith(lineComment, index)) {
+          push(line.slice(index), 'tok-c')
+          break
+        }
+        if (ch === '/' && line[index + 1] === '*') {
+          state.blockComment = true
+          push('/*', 'tok-c')
+          index += 2
+          continue
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+          if (language === 'python' && line.startsWith(ch.repeat(3), index)) {
+            state.triple = ch.repeat(3)
+            const end = line.indexOf(state.triple, index + 3)
+            if (end === -1) {
+              push(line.slice(index), 'tok-s')
+              return tokens
+            }
+            push(line.slice(index, end + 3), 'tok-s')
+            index = end + 3
+            continue
+          }
+          let cursor = index + 1
+          while (cursor < line.length) {
+            if (line[cursor] === '\\') {
+              cursor += 2
+              continue
+            }
+            if (line[cursor] === ch) {
+              cursor += 1
+              break
+            }
+            cursor += 1
+          }
+          push(line.slice(index, cursor), 'tok-s')
+          index = cursor
+          continue
+        }
+        if (ch >= '0' && ch <= '9' && (index === 0 || !/[\w$]/.test(line[index - 1]))) {
+          const match = /^(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(line.slice(index))
+          if (match) {
+            push(match[0], 'tok-n')
+            index += match[0].length
+            continue
+          }
+        }
+        if (/[A-Za-z_$\u4e00-\u9fa5]/.test(ch)) {
+          const match = /^[A-Za-z_$\u4e00-\u9fa5][\w$\u4e00-\u9fa5]*/.exec(line.slice(index))
+          if (match) {
+            const word = match[0]
+            push(word, classifyWord(word, language, line.slice(index + word.length)))
+            index += word.length
+            continue
+          }
+        }
+        push(ch, '')
+        index += 1
+      }
+      return tokens
+    }
+
+    function highlightMarkupLine(line) {
+      const tokens = []
+      const push = (text, cls) => {
+        if (text !== '') tokens.push({ t: text, c: cls || '' })
+      }
+      let cursor = 0
+      const pattern = /<!--[\s\S]*?-->|<\/?[A-Za-z][^>]*>/g
+      let match
+      while ((match = pattern.exec(line)) !== null) {
+        push(line.slice(cursor, match.index), '')
+        const chunk = match[0]
+        if (chunk.startsWith('<!--')) {
+          push(chunk, 'tok-c')
+        } else {
+          const open = /^<(\/?)([A-Za-z][\w:-]*)([\s\S]*?)(\/?)>$/.exec(chunk)
+          if (!open) {
+            push(chunk, 'tok-tag')
+          } else {
+            push('<' + open[1], 'tok-p')
+            push(open[2], 'tok-tag')
+            const attrs = open[3] || ''
+            const attrPattern = /([A-Za-z_:][\w:.-]*)(\s*=\s*)("[^"]*"|'[^']*')?/g
+            let attr
+            let last = 0
+            while ((attr = attrPattern.exec(attrs)) !== null) {
+              push(attrs.slice(last, attr.index), '')
+              push(attr[1], 'tok-a')
+              push(attr[2], 'tok-p')
+              if (attr[3]) push(attr[3], 'tok-s')
+              last = attrPattern.lastIndex
+            }
+            push(attrs.slice(last), '')
+            push(open[4] + '>', 'tok-p')
+          }
+        }
+        cursor = match.index + chunk.length
+      }
+      push(line.slice(cursor), '')
+      return tokens
+    }
+
+    function highlightToLines(code, language) {
+      const text = String(code ?? '')
+      const lines = text.split('\n')
+      if (language === 'markup') return lines.map(highlightMarkupLine)
+      const state = { blockComment: false, triple: null }
+      return lines.map((line) => scanCodeLine(line, language, state))
+    }
+
+    function tokensToNodes(tokens, keyPrefix) {
+      return tokens.map((token, index) => (
+        token.c
+          ? h('span', { key: keyPrefix + index, className: token.c }, token.t)
+          : token.t
+      ))
+    }
+
+    /* ── markdown renderer ───────────────────────────────────────────── */
+
+    const MD_FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/
+
+    function slugify(text) {
+      return String(text ?? '')
+        .replace(/[`*_~[\]()#!]/g, '')
+        .replace(/[^\p{L}\p{N}\s-]/gu, '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, '-')
+        .slice(0, 64) || 'section'
+    }
+
+    function listMatch(line) {
+      const match = /^(\s*)([-*+]|\d{1,4}[.)])\s+(.*)$/.exec(line)
+      if (!match) return null
+      const indent = match[1].replace(/\t/g, '    ').length
+      return {
+        indent,
+        marker: match[2],
+        ordered: /^\d/.test(match[2]),
+        content: match[3],
+      }
+    }
+
+    function isTableSeparator(line) {
+      return /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(line) && line.includes('-')
+    }
+
+    function splitTableRow(line) {
+      let text = line.trim()
+      if (text.startsWith('|')) text = text.slice(1)
+      if (text.endsWith('|')) text = text.slice(0, -1)
+      const cells = []
+      let current = ''
+      let escaped = false
+      for (const ch of text) {
+        if (escaped) {
+          current += ch
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '|') {
+          cells.push(current.trim())
+          current = ''
+        } else {
+          current += ch
+        }
+      }
+      cells.push(current.trim())
+      return cells
+    }
+
+    function splitLines(text) {
+      return String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
+    }
+
+    function startsBlock(line) {
+      if (/^\s*$/.test(line)) return true
+      if (MD_FENCE.test(line)) return true
+      if (/^ {0,3}#{1,6}\s+/.test(line)) return true
+      if (/^ {0,3}((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(line)) return true
+      if (/^ {0,3}>/.test(line)) return true
+      if (listMatch(line)) return true
+      if (line.includes('|')) return true
+      return false
+    }
+
+    function resolveRelativePath(currentPath, target) {
+      const url = String(target ?? '').trim()
+      if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return null
+      if (url.startsWith('#')) return null
+      const clean = decodeURIComponent(url.split('#')[0].split('?')[0])
+      if (!clean) return null
+      const base = String(currentPath ?? '').split('/').slice(0, -1)
+      const parts = clean.replace(/\\/g, '/').split('/')
+      for (const part of parts) {
+        if (part === '' || part === '.') continue
+        if (part === '..') {
+          if (base.length === 0) return null
+          base.pop()
+        } else {
+          base.push(part)
+        }
+      }
+      return base.join('/')
+    }
+
+    function renderInline(text, ctx, keyPrefix) {
+      const source = String(text ?? '')
+      if (source === '') return []
+      const nodes = []
+      let last = 0
+      let index = 0
+      const pattern = /(`+)([\s\S]*?)\1|!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(\*\*|__)([\s\S]+?)\7|~~([\s\S]+?)~~|\*([^*\n]+)\*|_([^_\n]+)_|(https?:\/\/[^\s<)）]+)/g
+      let match
+      while ((match = pattern.exec(source)) !== null) {
+        if (match.index > last) nodes.push(source.slice(last, match.index))
+        const key = keyPrefix + 'i' + (index++)
+        if (match[2] !== undefined && match[1]) {
+          nodes.push(h('code', { key }, match[2]))
+        } else if (match[3] !== undefined) {
+          const alt = match[3]
+          const url = match[4]
+          if (/^https?:\/\//i.test(url)) {
+            nodes.push(h('img', { key, src: url, alt, loading: 'lazy' }))
+          } else {
+            nodes.push(h('span', { key, className: 'idea-img-fallback', title: url }, '［图片：' + (alt || url) + '］'))
+          }
+        } else if (match[5] !== undefined) {
+          nodes.push(markdownLink(match[5], match[6], ctx, key))
+        } else if (match[8] !== undefined) {
+          nodes.push(h('strong', { key }, renderInline(match[8], ctx, key + 'b')))
+        } else if (match[9] !== undefined) {
+          nodes.push(h('del', { key }, renderInline(match[9], ctx, key + 'd')))
+        } else if (match[10] !== undefined) {
+          nodes.push(h('em', { key }, renderInline(match[10], ctx, key + 'e')))
+        } else if (match[11] !== undefined) {
+          nodes.push(h('em', { key }, renderInline(match[11], ctx, key + 'e')))
+        } else if (match[12] !== undefined) {
+          nodes.push(h('a', {
+            key,
+            href: match[12],
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          }, match[12]))
+        }
+        last = pattern.lastIndex
+      }
+      if (last < source.length) nodes.push(source.slice(last))
+      return nodes
+    }
+
+    function markdownLink(label, url, ctx, key) {
+      const external = /^https?:\/\//i.test(url) || /^mailto:/i.test(url)
+      const anchor = url.startsWith('#')
+      const onClick = (event) => {
+        if (external) return
+        event.preventDefault()
+        if (anchor) {
+          const id = decodeURIComponent(url.slice(1))
+          const element = document.getElementById(id)
+          if (element) element.scrollIntoView({ behavior: 'smooth', block: 'start' })
+          return
+        }
+        const resolved = resolveRelativePath(ctx.path, url)
+        if (resolved) ctx.openFile(resolved)
+      }
+      return h('a', {
+        key,
+        href: external || anchor ? url : '#',
+        ...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {}),
+        title: external ? url : (resolveRelativePath(ctx.path, url) || url),
+        onClick,
+      }, renderInline(label, ctx, key + 'l'))
+    }
+
+    function CopyButton({ text }) {
+      const [copied, setCopied] = useState(false)
+      const copy = () => {
+        const done = () => {
+          setCopied(true)
+          window.setTimeout(() => setCopied(false), 1200)
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done, () => {})
+        }
+      }
+      return h('button', {
+        className: 'idea-copybtn',
+        type: 'button',
+        title: COPY.copy,
+        onClick: copy,
+      }, copied ? COPY.copied : COPY.copy)
+    }
+
+    function MarkdownCodeBlock({ code, info }) {
+      const language = normalizeLanguage(info)
+      const highlighted = useMemo(() => {
+        if (!language || code.length > 120_000) return null
+        return highlightToLines(code, language)
+      }, [code, language])
+      return h('div', { className: 'idea-md-codeblock' },
+        h('div', { className: 'idea-md-codehead' },
+          h('span', null, info || 'text'),
+          h(CopyButton, { text: code }),
+        ),
+        h('pre', { className: 'idea-md-pre' },
+          h('code', null,
+            highlighted
+              ? highlighted.map((tokens, index) => h('div', { key: index, className: 'idea-line' },
+                tokens.length ? tokensToNodes(tokens, 'h' + index) : '\u00A0'))
+              : code,
+          ),
+        ),
+      )
+    }
+
+    function renderMarkdownBlocks(lines, ctx) {
+      const out = []
+      let index = 0
+      while (index < lines.length) {
+        const line = lines[index]
+        if (/^\s*$/.test(line)) {
+          index += 1
+          continue
+        }
+        if (/^\s*<!--/.test(line)) {
+          let cursor = index
+          while (cursor < lines.length && !lines[cursor].includes('-->')) cursor += 1
+          index = cursor + 1
+          continue
+        }
+        const fence = MD_FENCE.exec(line)
+        if (fence) {
+          const marker = fence[1]
+          const info = fence[2] || ''
+          const close = new RegExp('^ {0,3}' + (marker[0] === '`' ? '`{3,}' : '~{3,}') + '\\s*$')
+          const code = []
+          index += 1
+          while (index < lines.length && !close.test(lines[index])) {
+            code.push(lines[index])
+            index += 1
+          }
+          if (index < lines.length) index += 1
+          out.push(h(MarkdownCodeBlock, { key: 'b' + out.length, code: code.join('\n'), info }))
+          continue
+        }
+        const heading = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line)
+        if (heading) {
+          const level = heading[1].length
+          const id = ctx.slug(heading[2])
+          out.push(h('h' + level, { key: 'b' + out.length, id }, renderInline(heading[2], ctx, 'b' + out.length)))
+          index += 1
+          continue
+        }
+        if (/^ {0,3}((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(line)) {
+          out.push(h('hr', { key: 'b' + out.length }))
+          index += 1
+          continue
+        }
+        if (/^ {0,3}>/.test(line)) {
+          const quoted = []
+          while (index < lines.length) {
+            if (/^ {0,3}>/.test(lines[index])) {
+              quoted.push(lines[index].replace(/^ {0,3}>\s?/, ''))
+              index += 1
+            } else if (/^\s*$/.test(lines[index]) && index + 1 < lines.length && /^ {0,3}>/.test(lines[index + 1])) {
+              quoted.push('')
+              index += 1
+            } else {
+              break
+            }
+          }
+          out.push(h('blockquote', { key: 'b' + out.length }, renderMarkdownBlocks(quoted, ctx)))
+          continue
+        }
+        if (line.includes('|') && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+          const header = splitTableRow(line)
+          const separator = splitTableRow(lines[index + 1])
+          const align = header.map((_, cellIndex) => {
+            const cell = (separator[cellIndex] || '').trim()
+            const left = cell.startsWith(':')
+            const right = cell.endsWith(':')
+            if (left && right) return 'center'
+            if (right) return 'right'
+            if (left) return 'left'
+            return undefined
+          })
+          index += 2
+          const rows = []
+          while (index < lines.length && lines[index].includes('|') && !/^\s*$/.test(lines[index])) {
+            rows.push(splitTableRow(lines[index]))
+            index += 1
+          }
+          out.push(h('table', { key: 'b' + out.length },
+            h('thead', null, h('tr', null, header.map((cell, cellIndex) => h('th', {
+              key: cellIndex,
+              style: align[cellIndex] ? { textAlign: align[cellIndex] } : undefined,
+            }, renderInline(cell, ctx, 'th' + cellIndex))))),
+            rows.length
+              ? h('tbody', null, rows.map((row, rowIndex) => h('tr', { key: rowIndex },
+                row.map((cell, cellIndex) => h('td', {
+                  key: cellIndex,
+                  style: align[cellIndex] ? { textAlign: align[cellIndex] } : undefined,
+                }, renderInline(cell, ctx, 'td' + rowIndex + '-' + cellIndex))))))
+              : null,
+          ))
+          continue
+        }
+        const list = listMatch(line)
+        if (list) {
+          const parsed = parseMarkdownList(lines, index, ctx)
+          out.push(h(parsed.ordered ? 'ol' : 'ul', { key: 'b' + out.length }, parsed.items))
+          index = parsed.next
+          continue
+        }
+        const paragraph = [line]
+        index += 1
+        while (index < lines.length && !startsBlock(lines[index])) {
+          paragraph.push(lines[index])
+          index += 1
+        }
+        const inline = []
+        paragraph.forEach((entry, entryIndex) => {
+          if (entryIndex > 0) inline.push(h('br', { key: 'br' + entryIndex }))
+          inline.push(...renderInline(entry, ctx, 'p' + out.length + '-' + entryIndex))
+        })
+        out.push(h('p', { key: 'b' + out.length }, inline))
+      }
+      return out
+    }
+
+    function parseMarkdownList(lines, start, ctx) {
+      const first = listMatch(lines[start])
+      const ordered = first.ordered
+      const items = []
+      let index = start
+      while (index < lines.length) {
+        const match = listMatch(lines[index])
+        if (!match || match.indent !== first.indent || match.ordered !== ordered) break
+        const itemLines = [match.content]
+        let cursor = index + 1
+        while (cursor < lines.length) {
+          const next = listMatch(lines[cursor])
+          if (next && next.indent <= match.indent) break
+          if (/^\s*$/.test(lines[cursor])) {
+            const after = cursor + 1
+            if (after < lines.length && (listMatch(lines[after])?.indent > match.indent || /^\s{2,}\S/.test(lines[after]))) {
+              itemLines.push('')
+              cursor += 1
+              continue
+            }
+            break
+          }
+          itemLines.push(lines[cursor].replace(new RegExp('^\\s{0,' + (match.indent + 4) + '}'), ''))
+          cursor += 1
+        }
+        items.push(itemLines)
+        index = cursor
+      }
+      const children = items.map((itemLines, itemIndex) => {
+        let content = itemLines[0]
+        let checkbox = null
+        const task = /^\[([ xX])\]\s+(.*)$/.exec(content)
+        if (task) {
+          checkbox = h('input', {
+            key: 'cb',
+            type: 'checkbox',
+            checked: task[1].toLowerCase() === 'x',
+            disabled: true,
+          })
+          content = task[2]
+        }
+        const rest = itemLines.slice(1)
+        return h('li', { key: itemIndex },
+          checkbox,
+          renderInline(content, ctx, 'li' + itemIndex),
+          rest.some((entry) => entry.trim() !== '') ? renderMarkdownBlocks(rest, ctx) : null,
+        )
+      })
+      return { ordered, items: children, next: index }
+    }
+
+    function renderMarkdown(text, path, openFile) {
+      const lines = splitLines(text)
+      const slugs = new Map()
+      const ctx = {
+        path,
+        openFile: typeof openFile === 'function' ? openFile : () => {},
+        slug(source) {
+          const base = slugify(source)
+          const seen = (slugs.get(base) || 0) + 1
+          slugs.set(base, seen)
+          return seen === 1 ? base : base + '-' + seen
+        },
+      }
+      let index = 0
+      const out = []
+      if (/^---\s*$/.test(lines[0] || '')) {
+        let end = -1
+        for (let cursor = 1; cursor < Math.min(lines.length, 60); cursor += 1) {
+          if (/^(---|\.\.\.)\s*$/.test(lines[cursor])) {
+            end = cursor
+            break
+          }
+        }
+        if (end > 0) {
+          out.push(h('pre', { key: 'frontmatter', className: 'idea-frontmatter' }, lines.slice(1, end).join('\n')))
+          index = end + 1
+        }
+      }
+      return out.concat(renderMarkdownBlocks(lines.slice(index), ctx))
+    }
+
+    function MarkdownBody({ text, path, openFile }) {
+      const nodes = useMemo(() => renderMarkdown(text, path, openFile), [text, path, openFile])
+      return h('article', { className: 'idea-doc' }, nodes)
+    }
+
+    function normalizeLanguage(value) {
+      const name = String(value || '').trim().toLowerCase()
+      if (!name) return ''
+      const aliases = {
+        js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
+        ts: 'typescript', tsx: 'typescript',
+        py: 'python', sh: 'shell', bash: 'shell', zsh: 'shell',
+        ps1: 'powershell', ps: 'powershell',
+        yml: 'yaml', htm: 'markup', html: 'markup', xml: 'markup', svg: 'markup', vue: 'markup',
+        md: 'markdown', markdown: 'markdown',
+        rs: 'rust', kt: 'kotlin', rb: 'ruby', cs: 'csharp',
+        cpp: 'cpp', 'c++': 'cpp', hpp: 'cpp', h: 'c',
+      }
+      const resolved = aliases[name] || name
+      if (resolved === 'markdown') return ''
+      if (resolved === 'text' || resolved === 'plaintext' || resolved === 'txt') return ''
+      if (!KEYWORDS[resolved] && resolved !== 'markup') return ''
+      return resolved
+    }
+
+    /* ── layout persistence helpers ─────────────────────────────────── */
+
+    function readLayout() {
+      try {
+        const raw = window.localStorage.getItem(STORAGE_KEY)
+        if (!raw) return null
+        const parsed = JSON.parse(raw)
+        if (!parsed || typeof parsed !== 'object') return null
+        return parsed
+      } catch {
+        return null
+      }
+    }
+
+    function saveLayout(value) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value))
+      } catch {
+        /* ignore quota / privacy errors */
+      }
+    }
+
+    function clamp(value, min, max) {
+      if (!Number.isFinite(value)) return min
+      return Math.min(Math.max(value, min), Math.max(min, max))
+    }
+
+    /** One persisted editor preference (font offset / wrapping / mode). */
+    function readPreference(key, fallback) {
+      try {
+        const raw = window.localStorage.getItem(key)
+        return raw === null ? fallback : raw
+      } catch {
+        return fallback
+      }
+    }
+
+    function savePreference(key, value) {
+      try {
+        window.localStorage.setItem(key, String(value))
+      } catch {
+        /* ignore quota / privacy errors */
+      }
+    }
+
+    /** The tab strip keeps its own order so a finished neighbour never
+     *  re-sorts the row; new sessions append at the end. */
+    function readTabOrder() {
+      try {
+        const raw = window.localStorage.getItem(TAB_ORDER_KEY)
+        const parsed = raw ? JSON.parse(raw) : null
+        if (!Array.isArray(parsed)) return []
+        return parsed.filter((id) => typeof id === 'string' && id !== '')
+      } catch {
+        return []
+      }
+    }
+
+    function saveTabOrder(ids) {
+      try {
+        window.localStorage.setItem(TAB_ORDER_KEY, JSON.stringify(ids.slice(0, 40)))
+      } catch {
+        /* ignore quota / privacy errors */
+      }
+    }
+
+    /** Sessions the user closed from the tab strip. Closing is a strip-local
+     *  affordance: the Session itself stays in the workspace and reopens here
+     *  as soon as it becomes the active conversation again. */
+    function readClosedTabs() {
+      try {
+        const raw = window.localStorage.getItem(TAB_CLOSED_KEY)
+        const parsed = raw ? JSON.parse(raw) : null
+        if (!Array.isArray(parsed)) return []
+        return parsed.filter((id) => typeof id === 'string' && id !== '')
+      } catch {
+        return []
+      }
+    }
+
+    function saveClosedTabs(ids) {
+      try {
+        window.localStorage.setItem(TAB_CLOSED_KEY, JSON.stringify(ids.slice(-40)))
+      } catch {
+        /* ignore quota / privacy errors */
+      }
+    }
+
+    function readNumberPreference(key, fallback) {
+      const raw = Number(readPreference(key, String(fallback)))
+      return Number.isFinite(raw) ? raw : fallback
+    }
+
+    /**
+     * Absolute URL of one of this plugin's own Host routes, resolved against the
+     * page base: a leading slash would pin the request to the origin root and
+     * escape a reverse-proxy prefix (and, in the Electron shell, the dsh-app://
+     * forwarder that reaches the Host same-origin).
+     */
+    function apiUrl(name) {
+      const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : 'http://dsh.internal/'
+      return new URL('idea-shell/api/' + name, base).toString()
+    }
+
+    /** Saves one workspace file through the Host write route. */
+    async function saveWorkspaceFile(root, path, content) {
+      const response = await fetch(apiUrl('write'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root, path, content }),
+      })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        payload = null
+      }
+      if (!response.ok || !payload || payload.ok !== true) {
+        const message = payload && payload.error && payload.error.message
+        throw new Error(message || '保存失败 (HTTP ' + response.status + ')')
+      }
+      return payload.value ?? null
+    }
+
+    /** Splits a Remote failure into a human sentence. */
+    const ERRORS = {
+      'workspace-file/not-found': '文件不存在',
+      'workspace-file/outside-workspace': '该路径在工作区之外',
+      'workspace-file/too-large': '文件过大，无法预览',
+      'workspace-file/not-text': '不是文本文件，无法预览',
+      'workspace-file/not-regular-file': '不是普通文件',
+      'workspace-file/not-directory': '不是目录',
+      'workspace-file/search-failed': '搜索失败',
+      'gateway/cancelled': '已取消',
+    }
+
+    function errorText(error) {
+      if (!error) return COPY.loadError
+      const code = error.code ?? error.data?.code ?? error.message
+      if (typeof code === 'string' && ERRORS[code]) return ERRORS[code]
+      if (typeof error.message === 'string' && error.message) return error.message
+      return code ? String(code) : COPY.loadError
+    }
+
+    /**
+     * Decode one session file resource address:
+     *   dsh-resource://file/session/<sessionId>/<encoded relative path>
+     * A path outside the workspace keeps its absolute spelling in the same
+     * address. Returns null for every other resource type.
+     */
+    function previewAddressFile(address) {
+      const prefix = 'dsh-resource://file/session/'
+      if (typeof address !== 'string' || !address.startsWith(prefix)) return null
+      const rest = address.slice(prefix.length).split(/[?#]/)[0]
+      const cut = rest.indexOf('/')
+      if (cut <= 0) return null
+      try {
+        const sessionId = decodeURIComponent(rest.slice(0, cut))
+        const path = rest.slice(cut + 1).split('/').map((part) => decodeURIComponent(part)).join('/')
+        return sessionId && path ? { sessionId, path } : null
+      } catch {
+        return null
+      }
+    }
+
+    /* ── directory tree ──────────────────────────────────────────────── */
+
+    /** Directory listing cache shared by every tree row. */
+    function createTreeStore(remote) {
+      const cache = new Map()
+      const listeners = new Set()
+      const empty = { status: 'idle', entries: [], truncated: false, error: null }
+
+      const notify = () => {
+        for (const listener of [...listeners]) listener()
+      }
+
+      const subscribe = (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      }
+
+      const keyOf = (sessionId, path) => sessionId + '\u0000' + path
+
+      const set = (key, record) => {
+        cache.set(key, record)
+        notify()
+      }
+
+      const load = async (sessionId, path) => {
+        if (!sessionId) return
+        const key = keyOf(sessionId, path)
+        const current = cache.get(key)
+        if (current && (current.status === 'loading' || current.status === 'ready')) return
+        set(key, { status: 'loading', entries: current?.entries ?? [], truncated: false, error: null })
+        let result
+        try {
+          result = await remote.workspaceFiles.list(sessionId, path)
+        } catch (cause) {
+          set(key, { status: 'error', entries: [], truncated: false, error: { message: String(cause?.message ?? cause) } })
+          return
+        }
+        if (!result || result.ok !== true) {
+          set(key, { status: 'error', entries: [], truncated: false, error: result?.error ?? null })
+          return
+        }
+        const listing = result.value ?? {}
+        const entries = Array.isArray(listing.entries) ? [...listing.entries] : []
+        entries.sort((a, b) => {
+          const ad = a.type === 'directory' ? 0 : 1
+          const bd = b.type === 'directory' ? 0 : 1
+          if (ad !== bd) return ad - bd
+          return String(a.name).localeCompare(String(b.name), undefined, { numeric: true })
+        })
+        set(key, { status: 'ready', entries, truncated: Boolean(listing.truncated), error: null })
+      }
+
+      const refresh = (sessionId, path) => {
+        if (!sessionId) return
+        const key = keyOf(sessionId, path)
+        cache.delete(key)
+        void load(sessionId, path)
+      }
+
+      const get = (sessionId, path) => cache.get(keyOf(sessionId, path)) ?? empty
+
+      return { subscribe, load, refresh, get }
+    }
+
+    /** Subscribes one tree row to its directory listing. */
+    function useTreeRecord(store, sessionId, path) {
+      const snapshot = useSyncExternalStore(
+        store.subscribe,
+        () => store.get(sessionId, path),
+      )
+      useEffect(() => {
+        void store.load(sessionId, path)
+      }, [store, sessionId, path])
+      return snapshot
+    }
+
+    function childPath(parent, name) {
+      return parent === ROOT ? name : parent + '/' + name
+    }
+
+    const ICONS = {
+      menu: 'M4 6h16M4 12h16M4 18h16',
+      close: 'M6 6l12 12M18 6L6 18',
+      refresh: 'M20 11a8 8 0 1 0-.7 4.5M20 4v5h-5',
+      save: 'M5 4h11l3 3v13H5zM8 4v5h6V4M8 20v-6h8v6',
+      edit: 'M4 20l4.6-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z',
+      eye: 'M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z',
+      split: 'M4 4h16v16H4zM12 4v16',
+      wrap: 'M4 6h16M4 12h9a3 3 0 1 1 0 6H8M4 18h2',
+      file: 'M6 2h8l4 4v16H6zM14 2v5h5',
+      folder: 'M3 6h6l2 2h10v11H3z',
+      chevron: 'M9 6l6 6-6 6',
+      chevronDown: 'M6 9l6 6 6-6',
+      minus: 'M5 12h14',
+      plus: 'M12 5v14M5 12h14',
+      terminal: 'M4 5h16v14H4zM8 9l3 3-3 3M13 15h4',
+    }
+
+    function Icon({ name, size = 14 }) {
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.7,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+      }, h('path', { d: ICONS[name] || ICONS.file }))
+    }
+
+    function iconButton(name, title, onClick, extra) {
+      return h('button', {
+        className: 'idea-btn idea-iconbtn',
+        title,
+        'aria-label': title,
+        onClick,
+        ...(extra || {}),
+      }, h(Icon, { name }))
+    }
+
+    function FileBadge({ kind }) {
+      return h('span', {
+        className: 'idea-ext',
+        'data-ext': kind.ext || 'file',
+        title: kind.label,
+      }, kind.badge)
+    }
+
+    function TreeNode(props) {
+      const { store, sessionId, entry, path, depth, selected, onOpen } = props
+      const isDir = entry.type === 'directory'
+      const [open, setOpen] = useState(false)
+      const indent = 8 + depth * 12
+      // A single click previews the file (the preview tab is replaceable);
+      // a double click pins it so a later preview cannot take its place.
+      const onClick = () => {
+        if (isDir) setOpen((value) => !value)
+        else onOpen(path, { pin: false })
+      }
+      const onDoubleClick = () => {
+        if (!isDir) onOpen(path, { pin: true })
+      }
+      return h(React.Fragment, null,
+        h('div', {
+          className: 'idea-row',
+          style: { paddingLeft: indent },
+          'data-dir': isDir || undefined,
+          'data-selected': !isDir && selected === path ? '' : undefined,
+          role: 'treeitem',
+          title: path,
+          onClick,
+          onDoubleClick,
+        },
+          h('span', { className: 'idea-caret', 'data-open': isDir && open ? '' : undefined },
+            isDir ? '▶' : ''),
+          isDir
+            ? h('span', { className: 'idea-diricon' }, h(Icon, { name: 'folder', size: 13 }))
+            : h(FileBadge, { kind: fileKind(path) }),
+          h('span', { className: 'idea-name' }, String(entry.name)),
+          isDir ? null : h('span', { className: 'idea-spacer' }),
+        ),
+        isDir && open
+          ? h(TreeList, {
+            store, sessionId, path, depth: depth + 1, selected, onOpen,
+          })
+          : null,
+      )
+    }
+
+    function TreeList(props) {
+      const { store, sessionId, path, depth, selected, onOpen } = props
+      const record = useTreeRecord(store, sessionId, path)
+      if (record.status === 'loading' && record.entries.length === 0) {
+        return h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.loading)
+      }
+      if (record.status === 'error') {
+        return h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, errorText(record.error))
+      }
+      if (record.entries.length === 0 && record.status === 'ready') {
+        return h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.emptyDir)
+      }
+      return h(React.Fragment, null,
+        ...record.entries.map((entry) => h(TreeNode, {
+          key: String(entry.name),
+          store,
+          sessionId,
+          entry,
+          path: childPath(path, String(entry.name)),
+          depth,
+          selected,
+          onOpen,
+        })),
+        record.truncated
+          ? h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.truncated)
+          : null,
+      )
+    }
+
+    /* ── editor data ─────────────────────────────────────────────────── */
+
+    /** Loads the complete file text; the Remote streams pages of lines. */
+    async function readFullText(remote, sessionId, path) {
+      let text = ''
+      let offset = 1
+      for (let page = 0; page < EDITOR_MAX_PAGES; page += 1) {
+        const result = await remote.workspaceFiles.read(sessionId, path, { offset, limit: READ_PAGE_LINES })
+        if (!result || result.ok !== true) {
+          const detail = result?.error ?? {}
+          const failure = new Error(errorText(detail))
+          failure.code = detail.code || 'workspace-file/read-failed'
+          throw failure
+        }
+        const value = result.value ?? {}
+        const chunk = String(value.text ?? '')
+        if (page > 0 && text !== '' && chunk !== '' && !text.endsWith('\n')) text += '\n'
+        text += chunk
+        if (text.length > EDITOR_MAX_CHARS) {
+          const failure = new Error(COPY.readonlyLarge)
+          failure.code = 'workspace-file/too-large'
+          throw failure
+        }
+        if (value.eof !== false) return text
+        const lines = Number(value.lines ?? 0)
+        if (!Number.isFinite(lines) || lines <= 0) return text
+        offset += lines
+      }
+      return text
+    }
+
+    function useDocument(remote, sessionId, path, reloadToken) {
+      const [doc, setDoc] = useState({ status: 'idle', text: '', error: null })
+      const ticket = useRef(0)
+      useEffect(() => {
+        if (!sessionId || !path) {
+          setDoc({ status: 'idle', text: '', error: null })
+          return undefined
+        }
+        const current = ++ticket.current
+        setDoc({ status: 'loading', text: '', error: null })
+        readFullText(remote, sessionId, path).then((text) => {
+          if (current === ticket.current) setDoc({ status: 'ready', text, error: null })
+        }).catch((error) => {
+          if (current === ticket.current) setDoc({ status: 'error', text: '', error })
+        })
+        return () => {
+          ticket.current += 1
+        }
+      }, [remote, sessionId, path, reloadToken])
+      return doc
+    }
+
+    /** Streams one file's text into the preview pane, one page at a time. */
+    function useFileText(remote, sessionId, path) {
+      const [state, setState] = useState({ status: 'idle', pages: [], error: null, busy: false })
+      const request = useRef(0)
+
+      const load = useCallback(async (offset) => {
+        if (!sessionId || !path) return
+        const ticket = ++request.current
+        setState((prev) => ({ ...prev, status: prev.pages.length > 0 ? 'ready' : 'loading', busy: true, error: null }))
+        let result
+        try {
+          result = await remote.workspaceFiles.read(sessionId, path, { offset, limit: READ_LIMIT })
+        } catch (cause) {
+          if (ticket === request.current) {
+            setState({ status: 'error', pages: [], error: { message: String(cause?.message ?? cause) }, busy: false })
+          }
+          return
+        }
+        if (ticket !== request.current) return
+        if (!result || result.ok !== true) {
+          setState({ status: 'error', pages: [], error: result?.error ?? null, busy: false })
+          return
+        }
+        const page = result.value ?? {}
+        setState((prev) => {
+          const pages = offset <= 1 ? [page] : [...prev.pages, page]
+          return { status: 'ready', pages, error: null, busy: false }
+        })
+      }, [remote, sessionId, path])
+
+      useEffect(() => {
+        request.current += 1
+        setState({ status: 'idle', pages: [], error: null, busy: false })
+        void load(1)
+      }, [load])
+
+      return {
+        state,
+        loadMore: () => {
+          const pages = state.pages
+          const last = pages[pages.length - 1]
+          const next = last ? last.offset + (last.lines ?? 0) : 1
+          void load(next)
+        },
+      }
+    }
+
+    function PreviewBody(props) {
+      const { remote, sessionId, path } = props
+      const { state, loadMore } = useFileText(remote, sessionId, path)
+
+      if (state.status === 'loading') return h('div', { className: 'idea-note' }, COPY.loading)
+      if (state.status === 'error') return h('div', { className: 'idea-note' }, errorText(state.error))
+      const pages = state.pages
+      const first = pages[0]
+      if (!first) return h('div', { className: 'idea-note' }, COPY.empty)
+
+      const last = pages[pages.length - 1]
+      const total = last ? last.offset + (last.lines ?? 0) - 1 : 0
+      const gutter = Math.max(2, String(Math.max(total, 1)).length)
+      const rows = []
+      for (const page of pages) {
+        const lines = String(page.text ?? '').split('\n')
+        const base = page.offset ?? 1
+        for (let index = 0; index < lines.length; index += 1) {
+          rows.push(h('div', { key: base + index },
+            h('span', { className: 'idea-ln' }, String(base + index).padStart(gutter, ' ')),
+            lines[index] || ' ',
+          ))
+        }
+      }
+      return h('div', { className: 'idea-scroll' },
+        h('pre', { className: 'idea-code' }, rows),
+        last && last.eof === false
+          ? h('div', { className: 'idea-note' },
+            h('button', {
+              className: 'idea-btn',
+              disabled: state.busy || undefined,
+              onClick: loadMore,
+            }, state.busy ? COPY.loading : COPY.more))
+          : null,
+      )
+    }
+
+    /**
+     * Pointer-capture drag helper: reports deltas from the gesture origin.
+     * While a gesture runs the whole document keeps a resize cursor and stops
+     * selecting text, and the element carries `data-active` so the splitter
+     * can advertise itself. Capturing on the element also keeps the drag alive
+     * when the pointer leaves the 6px strip.
+     */
+    function useDrag(onStart, onMove, axis = 'x') {
+      return useCallback((event) => {
+        if (event.button !== 0) return
+        event.preventDefault()
+        const element = event.currentTarget
+        const originX = event.clientX
+        const originY = event.clientY
+        const start = onStart()
+        const body = document.body
+        const previousCursor = body.style.cursor
+        const previousSelect = body.style.userSelect
+        body.style.cursor = axis === 'x' ? 'col-resize' : 'row-resize'
+        body.style.userSelect = 'none'
+        element.setAttribute('data-active', '')
+        element.setPointerCapture(event.pointerId)
+        const move = (moveEvent) => onMove(start, moveEvent.clientX - originX, moveEvent.clientY - originY)
+        const end = () => {
+          element.removeEventListener('pointermove', move)
+          element.removeEventListener('pointerup', end)
+          element.removeEventListener('pointercancel', end)
+          element.removeAttribute('data-active')
+          body.style.cursor = previousCursor
+          body.style.userSelect = previousSelect
+          if (element.hasPointerCapture(event.pointerId)) element.releasePointerCapture(event.pointerId)
+        }
+        element.addEventListener('pointermove', move)
+        element.addEventListener('pointerup', end)
+        element.addEventListener('pointercancel', end)
+      }, [onStart, onMove, axis])
+    }
+
+    function useDebounced(value, delay) {
+      const [debounced, setDebounced] = useState(value)
+      useEffect(() => {
+        const timer = window.setTimeout(() => setDebounced(value), delay)
+        return () => window.clearTimeout(timer)
+      }, [value, delay])
+      return debounced
+    }
+
+    /* ── conversation helpers ────────────────────────────────────────── */
+
+    /** The active conversation: the most recently updated session kept in view. */
+    function retainedCount(summary) {
+      const retained = summary?.retainedBy
+      if (retained === null || retained === undefined) return 0
+      if (typeof retained === 'number') return retained
+      if (Array.isArray(retained)) return retained.length
+      if (retained instanceof Set) return retained.size
+      if (typeof retained === 'object') {
+        let total = 0
+        for (const value of Object.values(retained)) {
+          const numeric = Number(value)
+          if (Number.isFinite(numeric)) total += numeric
+        }
+        return total
+      }
+      return 1
+    }
+
+    function pickActive(state) {
+      const ids = Array.isArray(state?.ids) ? state.ids : []
+      const byId = state?.byId ?? {}
+      let best = null
+      for (const id of ids) {
+        const summary = byId[id]
+        if (!summary || retainedCount(summary) <= 0) continue
+        if (!best || (summary.updatedAt ?? 0) > (best.updatedAt ?? 0)) best = summary
+      }
+      return best
+    }
+
+    const EMPTY_SESSION_TABS = []
+
+    /** Subscribe to one Cordis snapshot store (status / workspace list). */
+    function useStoreValue(store) {
+      const [value, setValue] = React.useState(() => (store ? store.getSnapshot() : null))
+      React.useEffect(() => {
+        if (!store) return undefined
+        setValue(store.getSnapshot())
+        return store.subscribe(() => setValue(store.getSnapshot()))
+      }, [store])
+      return value
+    }
+
+    /**
+     * Eye-care overlay. The old separate bundle wrote `dsh.eye-care.enabled`,
+     * so keeping that key preserves the user's current choice across the merge.
+     */
+    const eyeCare = { on: false, listeners: new Set() }
+
+    function readEyeCare() {
+      try { return window.localStorage.getItem(EYE_KEY) === '1' } catch { return false }
+    }
+
+    function setEyeCare(on) {
+      const next = Boolean(on)
+      if (eyeCare.on === next) return
+      eyeCare.on = next
+      try { window.localStorage.setItem(EYE_KEY, next ? '1' : '0') } catch { /* private mode */ }
+      for (const listener of [...eyeCare.listeners]) {
+        try { listener() } catch { /* a stale subscriber must not break the toggle */ }
+      }
+    }
+
+    function useEyeCare() {
+      const [on, setOn] = React.useState(eyeCare.on)
+      React.useEffect(() => {
+        const listener = () => setOn(eyeCare.on)
+        eyeCare.listeners.add(listener)
+        return () => { eyeCare.listeners.delete(listener) }
+      }, [])
+      return on
+    }
+
+    /** The pill the old eye-care bundle put under the composer. */
+    function EyeCarePill() {
+      const on = useEyeCare()
+      return h('button', {
+        type: 'button',
+        className: 'idea-eye-pill',
+        title: on ? COPY.eyeOnHint : COPY.eyeOffHint,
+        'aria-pressed': on ? 'true' : 'false',
+        onClick: () => setEyeCare(!eyeCare.on),
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '5px',
+          margin: 0,
+          padding: '2px 9px 2px 7px',
+          font: 'inherit',
+          fontSize: '11px',
+          lineHeight: '16px',
+          fontWeight: 500,
+          color: 'inherit',
+          background: on ? 'rgba(232, 153, 58, 0.16)' : 'transparent',
+          border: '1px solid ' + (on ? 'rgba(232, 153, 58, 0.55)' : 'rgba(128, 128, 128, 0.35)'),
+          borderRadius: '999px',
+          cursor: 'pointer',
+          opacity: on ? 1 : 0.7,
+          transition: 'opacity 120ms ease, background-color 120ms ease, border-color 120ms ease',
+        },
+      },
+        h('svg', {
+          width: 11,
+          height: 11,
+          viewBox: '0 0 24 24',
+          'aria-hidden': true,
+          style: { display: 'block', flex: 'none' },
+        }, h('path', {
+          d: ICONS.eye,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 2,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        })),
+        on ? COPY.eyeOn : COPY.eyeOff,
+      )
+    }
+
+    /**
+     * Session tab strip above the conversation. The dock owns the selection:
+     * clicking a tab calls uiWorkspace.openSession, the same navigation the
+     * shipped Workspace browser uses. Tabs keep a fixed order (persisted, new
+     * sessions appended, drag to rearrange), can be hidden from the strip
+     * without touching the Session, and report activity: a pulsing dot while
+     * the session runs, a green mark once its task finished unopened.
+     */
+    function SessionTabs(props) {
+      const { useSessions, activeId, onSwitch, onRemoved, statusStore } = props
+      const state = useSessions((value) => value)
+      const statuses = useStoreValue(statusStore)
+      const [closed, setClosed] = React.useState(readClosedTabs)
+      const items = React.useMemo(() => {
+        if (!state || !Array.isArray(state.ids) || !state.byId) return EMPTY_SESSION_TABS
+        const rows = []
+        for (const id of state.ids) {
+          const summary = state.byId[id]
+          if (!summary || summary.origin === 'subagent') continue
+          if (closed.includes(id)) continue
+          rows.push({ id, title: String(summary.displayTitle || summary.title || id).trim() || id })
+        }
+        return rows
+      }, [state, closed])
+      const signature = items.map((item) => item.id).join('|')
+      const [order, setOrder] = React.useState(readTabOrder)
+      const dragRef = React.useRef(null)
+      const [dragId, setDragId] = React.useState(null)
+      const [overId, setOverId] = React.useState(null)
+
+      // Navigating to a hidden Session from the workspace gives it its tab back.
+      React.useEffect(() => {
+        if (!activeId) return
+        setClosed((previous) => {
+          if (!previous.includes(activeId)) return previous
+          const next = previous.filter((id) => id !== activeId)
+          saveClosedTabs(next)
+          return next
+        })
+      }, [activeId])
+
+      React.useEffect(() => {
+        const ids = signature === '' ? [] : signature.split('|')
+        setOrder((previous) => {
+          const next = previous.filter((id) => ids.includes(id))
+          for (const id of ids) if (!next.includes(id)) next.push(id)
+          if (next.length === previous.length && next.every((id, index) => id === previous[index])) return previous
+          saveTabOrder(next)
+          return next
+        })
+      }, [signature])
+
+      const reorder = React.useCallback((fromId, toId) => {
+        if (!fromId || !toId || fromId === toId) return
+        setOrder((previous) => {
+          const from = previous.indexOf(fromId)
+          const to = previous.indexOf(toId)
+          if (from < 0 || to < 0) return previous
+          const next = previous.slice()
+          next.splice(to, 0, next.splice(from, 1)[0])
+          saveTabOrder(next)
+          return next
+        })
+      }, [])
+
+      const moveToEnd = React.useCallback((id) => {
+        setOrder((previous) => {
+          const from = previous.indexOf(id)
+          if (from < 0 || from === previous.length - 1) return previous
+          const next = previous.slice()
+          next.push(next.splice(from, 1)[0])
+          saveTabOrder(next)
+          return next
+        })
+      }, [])
+
+      const hide = React.useCallback((id, neighbourId) => {
+        // Keep the visible conversation addressable: the open tab stays unless
+        // another tab can take over.
+        if (id === activeId && !neighbourId) return
+        dragRef.current = null
+        setDragId(null)
+        setOverId(null)
+        setClosed((previous) => {
+          if (previous.includes(id)) return previous
+          const next = [...previous, id]
+          saveClosedTabs(next)
+          return next
+        })
+        if (typeof onRemoved === 'function') onRemoved(id, neighbourId)
+      }, [onRemoved, activeId])
+
+      if (!items || items.length === 0) return null
+      const known = new Set(items.map((item) => item.id))
+      const ordered = order.filter((id) => known.has(id))
+      for (const item of items) if (!ordered.includes(item.id)) ordered.push(item.id)
+      const rows = ordered.map((id) => items.find((item) => item.id === id)).filter(Boolean)
+      return h('div', {
+        className: 'idea-session-tabs',
+        role: 'tablist',
+        'aria-label': COPY.tabsAria,
+        onDragLeave: (event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return
+          setOverId(null)
+        },
+        // Dropping past the last tab parks it at the end of the strip.
+        onDrop: (event) => {
+          if (event.target !== event.currentTarget) return
+          const from = dragRef.current
+          dragRef.current = null
+          setDragId(null)
+          setOverId(null)
+          if (from !== null) moveToEnd(from)
+        },
+      },
+        rows.map((item, index) => {
+          const status = statuses instanceof Map ? statuses.get(item.id) : undefined
+          const running = status ? status.running === true : false
+          const done = !running && status ? status.completionUnread === true : false
+          const active = item.id === activeId
+          const neighbour = rows.length > 1 ? rows[(index + 1) % rows.length] : null
+          return h('div', {
+            key: item.id,
+            className: 'idea-session-tabwrap',
+            draggable: true,
+            'data-active': active ? '' : undefined,
+            'data-done': done ? '' : undefined,
+            'data-dragging': dragId === item.id ? '' : undefined,
+            'data-over': overId === item.id && dragId !== item.id ? '' : undefined,
+            onDragStart: (event) => {
+              dragRef.current = item.id
+              setDragId(item.id)
+              try {
+                event.dataTransfer.effectAllowed = 'move'
+                event.dataTransfer.setData('text/plain', item.id)
+              } catch { /* older Chromium */ }
+            },
+            // Reorder on drop only: live reordering under the pointer makes the
+            // row oscillate when dragenter refires for nested children.
+            onDragEnter: () => {
+              const from = dragRef.current
+              if (from === null || from === item.id) return
+              setOverId(item.id)
+            },
+            onDragOver: (event) => {
+              event.preventDefault()
+              try { event.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
+            },
+            onDrop: (event) => {
+              event.preventDefault()
+              const from = dragRef.current
+              dragRef.current = null
+              setDragId(null)
+              setOverId(null)
+              if (from !== null) reorder(from, item.id)
+            },
+            onDragEnd: () => {
+              dragRef.current = null
+              setDragId(null)
+              setOverId(null)
+            },
+          },
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              className: 'idea-session-tab',
+              'aria-selected': active ? 'true' : 'false',
+              title: done ? item.title + ' · ' + COPY.tabDone : running ? item.title + ' · ' + COPY.tabRunning : item.title,
+              onClick: () => onSwitch(item.id),
+            },
+              running ? h('span', { className: 'idea-tab-dot', 'data-state': 'running' }) : null,
+              done ? h('span', { className: 'idea-tab-dot', 'data-state': 'done' }) : null,
+              h('span', { className: 'idea-tab-name' }, item.title),
+            ),
+            h('button', {
+              type: 'button',
+              className: 'idea-tab-close',
+              title: COPY.tabDelete,
+              'aria-label': COPY.tabDelete + ': ' + item.title,
+              draggable: false,
+              onMouseDown: (event) => event.stopPropagation(),
+              onClick: (event) => {
+                event.stopPropagation()
+                hide(item.id, neighbour ? neighbour.id : null)
+              },
+            }, '×'),
+          )
+        }),
+      )
+    }
+    /** Two-letter porcelain state, condensed for the version-control list. */
+    function gitBadge(entry) {
+      if (entry.x === '?' && entry.y === '?') return '?'
+      const x = entry.x === ' ' ? '' : entry.x
+      const y = entry.y === ' ' ? '' : entry.y
+      return (x + y) || 'M'
+    }
+
+    function gitGroup(entry) {
+      if (entry.x === '?' && entry.y === '?') return 'untracked'
+      if (entry.x === 'U' || entry.y === 'U'
+        || (entry.x === 'A' && entry.y === 'A')
+        || (entry.x === 'D' && entry.y === 'D')) return 'conflict'
+      if (entry.x !== ' ') return 'staged'
+      return 'changes'
+    }
+
+    function GitRow({ entry, onOpen }) {
+      const path = entry.rel || entry.path
+      const parts = path.split('/')
+      const name = parts.pop() || path
+      const dir = parts.join('/')
+      const badge = gitBadge(entry)
+      const deleted = entry.x === 'D' || entry.y === 'D'
+      const openable = !entry.outside && !deleted
+      return h('button', {
+        type: 'button',
+        className: 'idea-git-row',
+        'data-code': badge,
+        disabled: !openable,
+        title: entry.outside ? COPY.gitOutside : deleted ? COPY.gitDeleted : COPY.gitOpen,
+        onClick: openable ? () => onOpen(path) : undefined,
+      },
+        h('span', { className: 'idea-git-code', 'data-code': badge }, badge),
+        h('span', { className: 'idea-git-name' }, name),
+        dir ? h('span', { className: 'idea-git-dir' }, dir) : null,
+        entry.origPath
+          ? h('span', { className: 'idea-git-orig', title: entry.origPath }, '← ' + entry.origPath.split('/').pop())
+          : null,
+      )
+    }
+
+    /**
+     * Version-control tab for the workspace tree. The Host half exposes
+     * `GET /idea-shell/api/git?root=...`; this view renders the snapshot and
+     * opens changed files in the center editor. It polls slowly while visible
+     * so saves made in the same window show up without a manual refresh.
+     */
+    function GitStatusPanel(props) {
+      const { cwd, refreshToken, onOpen } = props
+      const [snapshot, setSnapshot] = useState(null)
+      const [error, setError] = useState(null)
+      const [busy, setBusy] = useState(true)
+      const [nonce, setNonce] = useState(0)
+
+      useEffect(() => {
+        if (!cwd) {
+          setSnapshot(null)
+          setError(null)
+          setBusy(false)
+          return undefined
+        }
+        let live = true
+        setBusy(true)
+        setError(null)
+        setSnapshot((current) => (current && current.cwd === cwd ? current : null))
+        const url = new URL('idea-shell/api/git', document.baseURI)
+        url.searchParams.set('root', cwd)
+        fetch(url, { cache: 'no-store' })
+          .then(async (response) => {
+            const json = await response.json()
+            if (!response.ok || !json || json.ok !== true) {
+              throw new Error(json?.error?.message || ('HTTP ' + response.status))
+            }
+            return json.value
+          })
+          .then((value) => { if (live) setSnapshot(value) })
+          .catch((cause) => { if (live) setError(cause instanceof Error ? cause.message : String(cause)) })
+          .finally(() => { if (live) setBusy(false) })
+        return () => { live = false }
+      }, [cwd, nonce, refreshToken])
+
+      useEffect(() => {
+        const timer = setInterval(() => setNonce((value) => value + 1), 12000)
+        return () => clearInterval(timer)
+      }, [])
+
+      const groups = useMemo(() => {
+        const result = { conflict: [], staged: [], changes: [], untracked: [] }
+        if (snapshot && Array.isArray(snapshot.entries)) {
+          for (const entry of snapshot.entries) result[gitGroup(entry)].push(entry)
+        }
+        return result
+      }, [snapshot])
+
+      if (!cwd) return h('div', { className: 'idea-note' }, COPY.noWorkspace)
+      if (error) {
+        return h('div', { className: 'idea-git-state' },
+          h('div', { className: 'idea-note' }, COPY.gitError + '：' + error),
+          h('button', { className: 'idea-btn', onClick: () => setNonce((value) => value + 1) }, COPY.retry),
+        )
+      }
+      if (!snapshot) return h('div', { className: 'idea-note' }, busy ? COPY.loading : COPY.gitError)
+      if (!snapshot.isRepo) {
+        const message = snapshot.code === 'git-not-found'
+          ? COPY.gitNoGit
+          : snapshot.code === 'not-a-repo'
+            ? COPY.gitNotRepo
+            : COPY.gitError + (snapshot.message ? '：' + snapshot.message : '')
+        return h('div', { className: 'idea-git-state' },
+          h('div', { className: 'idea-note' }, message),
+          h('button', { className: 'idea-btn', onClick: () => setNonce((value) => value + 1) }, COPY.retry),
+        )
+      }
+
+      const total = groups.conflict.length + groups.staged.length
+        + groups.changes.length + groups.untracked.length
+      const section = (title, rows) => (rows.length === 0 ? null : h('div', { className: 'idea-git-section' },
+        h('div', { className: 'idea-git-section-title' },
+          h('span', null, title),
+          h('span', { className: 'idea-git-section-count' }, rows.length),
+        ),
+        rows.map((entry, index) => h(GitRow, {
+          key: entry.path + ':' + entry.x + entry.y + ':' + index,
+          entry,
+          onOpen,
+        })),
+      ))
+
+      return h('div', { className: 'idea-git' },
+        h('div', { className: 'idea-git-head' },
+          h('div', { className: 'idea-git-branch' },
+            h('span', { className: 'idea-git-branchicon' }, '⎇'),
+            h('span', { className: 'idea-git-branchname' }, snapshot.branch || COPY.gitDetached),
+            snapshot.upstream ? h('span', { className: 'idea-git-upstream' }, snapshot.upstream) : null,
+          ),
+          h('div', { className: 'idea-git-counts' },
+            snapshot.ahead ? h('span', { className: 'idea-git-ahead', title: COPY.gitAhead }, '↑' + snapshot.ahead) : null,
+            snapshot.behind ? h('span', { className: 'idea-git-behind', title: COPY.gitBehind }, '↓' + snapshot.behind) : null,
+            h('span', { className: 'idea-git-total', title: snapshot.root }, total),
+          ),
+        ),
+        total === 0
+          ? h('div', { className: 'idea-note' }, COPY.gitClean)
+          : h('div', { className: 'idea-git-list' },
+            section(COPY.gitConflicts, groups.conflict),
+            section(COPY.gitStaged, groups.staged),
+            section(COPY.gitChanges, groups.changes),
+            section(COPY.gitUntracked, groups.untracked),
+          ),
+      )
+    }
+
+    /* ── version-control diff ────────────────────────────────────────── */
+
+    /** One hunk row: both line numbers, the sign, then the text itself. */
+    function DiffRow({ row, onJump }) {
+      const target = row.newLine === null ? row.oldLine : row.newLine
+      return h('div', {
+        className: 'idea-diffrow',
+        'data-type': row.type,
+        title: COPY.diffJumpHint,
+        onClick: target === null || target === undefined ? undefined : () => onJump(target),
+      },
+        h('span', { className: 'idea-diffln' }, row.oldLine === null ? '' : String(row.oldLine)),
+        h('span', { className: 'idea-diffln' }, row.newLine === null ? '' : String(row.newLine)),
+        h('span', { className: 'idea-diffmark' }, row.type === 'add' ? '+' : row.type === 'del' ? '−' : ' '),
+        h('span', { className: 'idea-difftext' }, row.text === '' ? '\u00a0' : row.text),
+      )
+    }
+
+    /**
+     * Unified diff for one workspace file, served by the Host half at
+     * `GET /idea-shell/api/diff`. Every row carries the line it addresses in
+     * the working tree, and clicking it hands that number back so the editor
+     * can put the caret exactly on the change.
+     */
+    function DiffView({ cwd, path, revision, onJump }) {
+      const [state, setState] = useState({ status: 'loading', value: null, message: null })
+      const [nonce, setNonce] = useState(0)
+
+      useEffect(() => {
+        if (!cwd || !path) {
+          setState({ status: 'error', value: null, message: COPY.noWorkspace })
+          return undefined
+        }
+        let live = true
+        setState((current) => ({ status: current.value ? 'ready' : 'loading', value: current.value, message: null }))
+        const url = new URL('idea-shell/api/diff', document.baseURI)
+        url.searchParams.set('root', cwd)
+        url.searchParams.set('path', path)
+        fetch(url, { cache: 'no-store' })
+          .then(async (response) => {
+            const json = await response.json()
+            if (!response.ok || !json || json.ok !== true) {
+              throw new Error(json?.error?.message || ('HTTP ' + response.status))
+            }
+            return json.value
+          })
+          .then((value) => { if (live) setState({ status: 'ready', value, message: null }) })
+          .catch((cause) => {
+            if (live) setState({ status: 'error', value: null, message: cause instanceof Error ? cause.message : String(cause) })
+          })
+        return () => { live = false }
+      }, [cwd, path, revision, nonce])
+
+      const refresh = useCallback(() => setNonce((value) => value + 1), [])
+      const value = state.value
+
+      let content
+      if (state.status === 'loading') {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffLoading)
+      } else if (state.status === 'error') {
+        content = h('div', { className: 'idea-empty' },
+          h(Icon, { name: 'file', size: 36 }),
+          h('div', { className: 'idea-empty-title' }, COPY.diffFailed),
+          h('div', { className: 'idea-empty-hint' }, state.message || ''),
+          h('button', { className: 'idea-btn idea-retry', onClick: refresh }, COPY.retry),
+        )
+      } else if (!value) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffEmpty)
+      } else if (value.isRepo === false) {
+        content = h('div', { className: 'idea-empty' },
+          h(Icon, { name: 'file', size: 36 }),
+          h('div', { className: 'idea-empty-title' }, COPY.diffNoRepo),
+          value.message ? h('div', { className: 'idea-empty-hint' }, String(value.message)) : null,
+          h('button', { className: 'idea-btn idea-retry', onClick: refresh }, COPY.retry),
+        )
+      } else if (value.outside) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffOutside)
+      } else if (value.binary) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffBinary)
+      } else if (value.tooLarge) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffTooLarge)
+      } else if (value.empty) {
+        content = h('div', { className: 'idea-diffempty' },
+          h('span', null, COPY.diffEmpty),
+          h('button', { className: 'idea-btn', onClick: refresh }, COPY.refresh),
+        )
+      } else {
+        content = h('div', { className: 'idea-diffscroll' },
+          value.hunks.map((hunk, index) => h('div', { key: 'hunk-' + index, className: 'idea-diffhunk' },
+            h('div', {
+              className: 'idea-diffhead',
+              title: COPY.diffJump,
+              onClick: () => onJump(hunk.newStart || 1),
+            },
+              h('span', null, hunk.header),
+              hunk.section ? h('span', { className: 'idea-diffhint' }, hunk.section) : null,
+            ),
+            hunk.lines.map((row, rowIndex) => h(DiffRow, {
+              key: 'row-' + index + '-' + rowIndex,
+              row,
+              onJump,
+            })),
+          )),
+        )
+      }
+
+      const code = value && value.status ? String(value.status.x) + String(value.status.y) : ''
+      const bar = state.status === 'ready' && value && !value.binary && !value.tooLarge && value.isRepo !== false
+        ? h('div', { className: 'idea-diffbar' },
+          value.branch
+            ? h('span', { className: 'idea-diffbranch', title: COPY.diffBranch }, '⎇ ' + value.branch)
+            : null,
+          code.trim() ? h('span', { className: 'idea-diffcode' }, code.replace(/ /g, '·')) : null,
+          value.untracked ? h('span', null, COPY.diffUntracked) : null,
+          value.hunks && value.hunks.length
+            ? h('span', { className: 'idea-diffplus' }, '+' + value.added)
+            : null,
+          value.hunks && value.hunks.length
+            ? h('span', { className: 'idea-diffminus' }, '−' + value.removed)
+            : null,
+          value.truncated ? h('span', { className: 'idea-diffhint' }, COPY.diffTruncated) : null,
+          h('span', { className: 'idea-spacer' }),
+          h('span', { className: 'idea-diffhint' }, COPY.diffJumpHint),
+          h('button', { className: 'idea-btn idea-iconbtn', title: COPY.refresh, onClick: refresh }, h(Icon, { name: 'refresh' })),
+        )
+        : null
+
+      return h('div', { className: 'idea-diffview' }, bar, content)
+    }
+
+    /** Fallbacks used when a sibling plugin has not published its root hooks yet. */
+    const NO_PANEL_INFO = () => ({
+      activePanelId: null,
+      drawer: false,
+      rightbar: { shown: false, width: 0, fullscreen: false },
+    })
+    const EMPTY_SESSIONS = { ids: [], byId: {} }
+    const useNoSessions = (selector) => selector(EMPTY_SESSIONS)
+
+    /* ── editor components ───────────────────────────────────────────── */
+
+    function wordCount(text) {
+      const source = String(text ?? '')
+      const cjk = (source.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g) || []).length
+      const latin = (source.replace(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g, ' ').match(/[A-Za-z0-9_]+/g) || []).length
+      return cjk + latin
+    }
+
+    function CodeReadView({ text, language, wrap }) {
+      const lines = useMemo(() => String(text ?? '').split('\n'), [text])
+      const highlighted = useMemo(() => {
+        if (!text || text.length > HIGHLIGHT_MAX_CHARS) return null
+        if (!language || language === 'text') return null
+        if (language === 'markdown') return null
+        return highlightToLines(text, language)
+      }, [text, language])
+      return h('div', { className: 'idea-scroll' },
+        h('div', { className: 'idea-codewrap' },
+          wrap ? null : h('div', { className: 'idea-gutter' },
+            h('div', null, lines.map((_, index) => h('div', { key: index }, index + 1)))),
+          h('pre', { className: 'idea-code-layer', 'data-wrap': wrap ? '' : undefined },
+            lines.map((line, index) => h('div', { key: index, className: 'idea-line' },
+              highlighted
+                ? (highlighted[index].length
+                  ? tokensToNodes(highlighted[index], 'c' + index)
+                  : '\u00A0')
+                : (line === '' ? '\u00A0' : line)))),
+        ),
+      )
+    }
+
+    function Editor(props) {
+      const {
+        value, onChange, language, wrap, onSave, onCaret, placeholder, goto,
+      } = props
+      const textareaRef = useRef(null)
+      const gutterRef = useRef(null)
+      const pendingSelection = useRef(null)
+      const lines = useMemo(() => (value === '' ? [''] : value.split('\n')), [value])
+      const indentUnit = language === 'python' ? '    ' : '  '
+
+      useEffect(() => {
+        if (!pendingSelection.current || !textareaRef.current) return
+        const { start, end } = pendingSelection.current
+        pendingSelection.current = null
+        textareaRef.current.setSelectionRange(start, end)
+      }, [value])
+
+      // A click on a diff row asks for the caret at that line. Focusing the
+      // textarea first lets the browser scroll the caret into view; the
+      // explicit scrollTop keeps the context above the line readable.
+      useEffect(() => {
+        const element = textareaRef.current
+        const target = goto && Number.isFinite(goto.line) ? goto.line : 0
+        if (!element || target <= 0) return
+        const text = element.value
+        let offset = 0
+        let line = 1
+        while (line < target && offset < text.length) {
+          const next = text.indexOf('\n', offset)
+          if (next === -1) { offset = text.length; break }
+          offset = next + 1
+          line += 1
+        }
+        element.focus({ preventScroll: true })
+        element.setSelectionRange(offset, offset)
+        const style = window.getComputedStyle(element)
+        const parsed = parseFloat(style.lineHeight)
+        const fontSize = parseFloat(style.fontSize)
+        const lineHeight = Number.isFinite(parsed) && parsed > 0
+          ? parsed
+          : (Number.isFinite(fontSize) ? fontSize * 1.6 : 22)
+        const top = Math.max(0, (target - 1) * lineHeight - element.clientHeight / 2 + lineHeight / 2)
+        element.scrollTop = top
+        if (gutterRef.current) gutterRef.current.style.transform = 'translateY(' + (-top) + 'px)'
+        if (onCaret) onCaret({ line: target, column: 1 })
+      }, [goto])
+
+      const reportCaret = useCallback((element) => {
+        if (!onCaret || !element) return
+        const position = element.selectionStart ?? 0
+        const before = element.value.slice(0, position)
+        const line = before.split('\n').length
+        const column = position - before.lastIndexOf('\n')
+        onCaret({ line, column })
+      }, [onCaret])
+
+      const commit = useCallback((nextValue, start, end) => {
+        pendingSelection.current = { start, end }
+        onChange(nextValue)
+      }, [onChange])
+
+      const handleKeyDown = useCallback((event) => {
+        const element = event.currentTarget
+        const modifier = event.ctrlKey || event.metaKey
+        if (modifier && event.key.toLowerCase() === 's') {
+          event.preventDefault()
+          onSave()
+          return
+        }
+        if (event.key === 'Tab') {
+          event.preventDefault()
+          const start = element.selectionStart
+          const end = element.selectionEnd
+          const currentValue = element.value
+          if (start !== end) {
+            const lineStart = currentValue.lastIndexOf('\n', start - 1) + 1
+            const block = currentValue.slice(lineStart, end)
+            const shifted = event.shiftKey
+              ? block.split('\n').map((line) => line.startsWith(indentUnit) ? line.slice(indentUnit.length) : line.replace(/^\s{1,4}/, '')).join('\n')
+              : block.split('\n').map((line) => indentUnit + line).join('\n')
+            commit(currentValue.slice(0, lineStart) + shifted + currentValue.slice(end), lineStart, lineStart + shifted.length)
+          } else if (event.shiftKey) {
+            const lineStart = currentValue.lastIndexOf('\n', start - 1) + 1
+            const line = currentValue.slice(lineStart, start)
+            if (line.startsWith(indentUnit)) {
+              commit(currentValue.slice(0, lineStart) + line.slice(indentUnit.length) + currentValue.slice(start), start - indentUnit.length, start - indentUnit.length)
+            }
+          } else {
+            commit(currentValue.slice(0, start) + indentUnit + currentValue.slice(end), start + indentUnit.length, start + indentUnit.length)
+          }
+          return
+        }
+        if (modifier && event.key.toLowerCase() === 'b' && language === 'markdown') {
+          event.preventDefault()
+          const start = element.selectionStart
+          const end = element.selectionEnd
+          const selected = element.value.slice(start, end) || '粗体'
+          const next = element.value.slice(0, start) + '**' + selected + '**' + element.value.slice(end)
+          commit(next, start + 2, start + 2 + selected.length)
+          return
+        }
+        if (modifier && event.key.toLowerCase() === 'i' && language === 'markdown') {
+          event.preventDefault()
+          const start = element.selectionStart
+          const end = element.selectionEnd
+          const selected = element.value.slice(start, end) || '斜体'
+          const next = element.value.slice(0, start) + '*' + selected + '*' + element.value.slice(end)
+          commit(next, start + 1, start + 1 + selected.length)
+          return
+        }
+        if (event.key === 'Enter' && !event.shiftKey && !modifier) {
+          const start = element.selectionStart
+          if (start !== element.selectionEnd) return
+          const currentValue = element.value
+          const lineStart = currentValue.lastIndexOf('\n', start - 1) + 1
+          const line = currentValue.slice(lineStart, start)
+          const list = /^(\s*)([-*+]|\d{1,4}[.)])\s+(.*)$/.exec(line)
+          if (list) {
+            event.preventDefault()
+            const [, indent, marker, content] = list
+            if (content.trim() === '') {
+              const next = currentValue.slice(0, lineStart) + indent + currentValue.slice(start)
+              commit(next, lineStart + indent.length, lineStart + indent.length)
+              return
+            }
+            let nextMarker = marker
+            if (/^\d/.test(marker)) {
+              const number = parseInt(marker, 10)
+              nextMarker = String(number + 1) + marker.slice(-1)
+            }
+            const inserted = '\n' + indent + nextMarker + ' ' + (content.startsWith('[ ] ') ? '[ ] ' : '')
+            const next = currentValue.slice(0, start) + inserted + currentValue.slice(element.selectionEnd)
+            commit(next, start + inserted.length, start + inserted.length)
+            return
+          }
+          const leading = /^\s*/.exec(line)[0]
+          if (leading) {
+            event.preventDefault()
+            const inserted = '\n' + leading
+            const next = currentValue.slice(0, start) + inserted + currentValue.slice(start)
+            commit(next, start + inserted.length, start + inserted.length)
+          }
+        }
+      }, [commit, indentUnit, language, onSave])
+
+      const handleChange = useCallback((event) => {
+        onChange(event.currentTarget.value)
+        reportCaret(event.currentTarget)
+      }, [onChange, reportCaret])
+
+      const handleScroll = useCallback((event) => {
+        if (gutterRef.current) {
+          gutterRef.current.style.transform = 'translateY(' + (-event.currentTarget.scrollTop) + 'px)'
+        }
+      }, [])
+
+      return h('div', { className: 'idea-editwrap' },
+        wrap ? null : h('div', { className: 'idea-gutter idea-gutter-edit' },
+          h('div', { ref: gutterRef }, lines.map((_, index) => h('div', { key: index }, index + 1)))),
+        h('textarea', {
+          ref: textareaRef,
+          className: 'idea-textarea',
+          value,
+          'data-wrap': wrap ? '' : undefined,
+          wrap: wrap ? 'soft' : 'off',
+          spellCheck: false,
+          autoCapitalize: 'off',
+          autoCorrect: 'off',
+          placeholder,
+          onChange: handleChange,
+          onKeyDown: handleKeyDown,
+          onScroll: handleScroll,
+          onClick: (event) => reportCaret(event.currentTarget),
+          onKeyUp: (event) => reportCaret(event.currentTarget),
+          onSelect: (event) => reportCaret(event.currentTarget),
+        }),
+      )
+    }
+
+    function ModeTabs({ options, value, onChange }) {
+      return h('div', { className: 'idea-tabs', role: 'tablist' },
+        options.map((option) => h('button', {
+          key: option.value,
+          type: 'button',
+          className: 'idea-tab',
+          role: 'tab',
+          title: option.title,
+          'data-active': value === option.value ? '' : undefined,
+          onClick: () => onChange(option.value),
+        }, option.label)))
+    }
+
+    function FontControl({ offset, onChange }) {
+      return h('div', { className: 'idea-fontctl' },
+        h('button', {
+          type: 'button',
+          className: 'idea-btn idea-fontbtn',
+          title: COPY.fontSmaller + '（当前跟随对话）',
+          onClick: () => onChange(clamp(offset - 1, FONT_MIN_OFFSET, FONT_MAX_OFFSET)),
+        }, 'A−'),
+        h('button', {
+          type: 'button',
+          className: 'idea-fontlabel',
+          title: COPY.fontReset,
+          onClick: () => onChange(0),
+        }, offset === 0 ? 'Aa' : (offset > 0 ? '+' + offset : String(offset))),
+        h('button', {
+          type: 'button',
+          className: 'idea-btn idea-fontbtn',
+          title: COPY.fontLarger + '（当前跟随对话）',
+          onClick: () => onChange(clamp(offset + 1, FONT_MIN_OFFSET, FONT_MAX_OFFSET)),
+        }, 'A+'),
+      )
+    }
+
+    function StatusBar({ path, kind, draft, lineCount, charCount, caret, dirty, saveStatus, saveError, mode }) {
+      const languageLabel = kind.label
+      const state = saveError ? 'error' : saveStatus === 'saving' ? 'saving' : dirty ? 'dirty' : 'saved'
+      const label = saveError
+        ? COPY.saveFailed
+        : saveStatus === 'saving'
+          ? COPY.saving
+          : dirty
+            ? COPY.unsaved
+            : COPY.saved
+      return h('div', { className: 'idea-statusbar' },
+        h('span', { className: 'idea-stat idea-stat-path', title: path }, path),
+        h('span', { className: 'idea-spacer' }),
+        (mode === 'edit' || mode === 'split')
+          ? h('span', { className: 'idea-stat' }, COPY.line + ' ' + caret.line + '，' + COPY.col + ' ' + caret.column)
+          : null,
+        h('span', { className: 'idea-stat' }, lineCount + ' ' + COPY.linesUnit),
+        h('span', { className: 'idea-stat' }, wordCount(draft) + ' 字'),
+        h('span', { className: 'idea-stat' }, COPY.utf8),
+        h('span', { className: 'idea-stat' }, COPY.lf),
+        h('span', { className: 'idea-stat' }, languageLabel),
+        h('span', {
+          className: 'idea-status',
+          'data-state': state,
+          title: saveError || undefined,
+        }, label),
+      )
+    }
+
+    function FileWorkspace(props) {
+      const {
+        remote, sessionId, cwd, path, treeHidden, onExpandTree, onClose, onOpenFile,
+        onDirtyChange, mdMode, onMdModeChange, codeMode, onCodeModeChange,
+        wrap, onWrapChange, fontOffset, onFontOffsetChange, diffHint, onSaved,
+      } = props
+      const kind = useMemo(() => fileKind(path), [path])
+      const [reloadToken, setReloadToken] = useState(0)
+      const doc = useDocument(remote, sessionId, path, reloadToken)
+      const [draft, setDraft] = useState('')
+      const [baseline, setBaseline] = useState('')
+      const [saveStatus, setSaveStatus] = useState('saved')
+      const [saveError, setSaveError] = useState(null)
+      const [caret, setCaret] = useState({ line: 1, column: 1 })
+      const deferredDraft = useDebounced(draft, 140)
+
+      const ready = doc.status === 'ready'
+      const dirty = ready && draft !== baseline
+      // The visible tab lives here and not in the shell because "变更" only
+      // applies to this one file; the markdown/code choice still persists.
+      const [mode, setModeState] = useState(() => (kind.markdown ? mdMode : codeMode))
+      const [jump, setJump] = useState(null)
+      const [revision, setRevision] = useState(0)
+
+      useEffect(() => {
+        if (!ready) return
+        setDraft(doc.text)
+        setBaseline(doc.text)
+        setSaveStatus('saved')
+        setSaveError(null)
+        setCaret({ line: 1, column: 1 })
+      }, [ready, doc.text])
+
+      useEffect(() => {
+        onDirtyChange(dirty)
+      }, [dirty, onDirtyChange])
+
+      useEffect(() => {
+        if (!dirty) return undefined
+        const handler = (event) => {
+          event.preventDefault()
+          event.returnValue = ''
+        }
+        window.addEventListener('beforeunload', handler)
+        return () => window.removeEventListener('beforeunload', handler)
+      }, [dirty])
+
+      // A click in the version-control tab asks for this file's diff; the
+      // nonce makes clicking the same file twice open the diff again.
+      useEffect(() => {
+        if (!diffHint) return
+        setModeState('diff')
+      }, [diffHint])
+
+      const save = useCallback(async () => {
+        if (!ready || !dirty || saveStatus === 'saving') return
+        setSaveStatus('saving')
+        setSaveError(null)
+        try {
+          await saveWorkspaceFile(cwd, path, draft)
+          setBaseline(draft)
+          setSaveStatus('saved')
+          setRevision((value) => value + 1)
+          if (onSaved) onSaved(path)
+          onDirtyChange(false)
+        } catch (error) {
+          setSaveStatus('error')
+          setSaveError(String(error?.message ?? error))
+        }
+      }, [ready, dirty, saveStatus, cwd, path, draft, onDirtyChange])
+
+      const reload = useCallback(() => {
+        if (dirty && !window.confirm(COPY.discard)) return
+        onDirtyChange(false)
+        setReloadToken((value) => value + 1)
+      }, [dirty, onDirtyChange])
+
+      const close = useCallback(() => {
+        if (dirty && !window.confirm(COPY.discard)) return
+        onDirtyChange(false)
+        onClose()
+      }, [dirty, onDirtyChange, onClose])
+
+      const lineCount = useMemo(() => (draft === '' ? 0 : draft.split('\n').length), [draft])
+      const charCount = draft.length
+      const name = path.split('/').pop()
+      const dir = path.split('/').slice(0, -1).join('/')
+
+      const diffTab = { value: 'diff', label: COPY.modeDiff, title: COPY.gitViewDiff }
+      const modeOptions = kind.markdown
+        ? [
+          { value: 'preview', label: COPY.modePreview, title: '渲染后的 Markdown' },
+          { value: 'edit', label: COPY.modeEdit, title: '编辑 Markdown 源文' },
+          { value: 'split', label: COPY.modeSplit, title: COPY.splitHint },
+          diffTab,
+        ]
+        : [
+          { value: 'read', label: COPY.modeRead, title: '带行号的只读源码' },
+          { value: 'edit', label: COPY.modeEdit, title: '编辑文件' },
+          diffTab,
+        ]
+
+      // Only the persistent panes are remembered; "变更" resets on reopen so a
+      // file is never opened on a diff the user did not ask for.
+      const setMode = useCallback((next) => {
+        setModeState(next)
+        if (next === 'diff') return
+        if (kind.markdown) onMdModeChange(next)
+        else onCodeModeChange(next)
+      }, [kind.markdown, onMdModeChange, onCodeModeChange])
+
+      let body
+      if (doc.status === 'loading') {
+        body = h('div', { className: 'idea-preview-body' }, h('div', { className: 'idea-note idea-note-center' }, COPY.loading))
+      } else if (doc.status === 'error') {
+        const code = String(doc.error?.code ?? '')
+        if (code === 'workspace-file/not-text' || kind.image) {
+          body = h('div', { className: 'idea-preview-body' },
+            h('div', { className: 'idea-empty' },
+              h(Icon, { name: 'file', size: 40 }),
+              h('div', { className: 'idea-empty-title' }, kind.image ? COPY.binary : COPY.notText),
+              h('div', { className: 'idea-empty-hint' }, COPY.notTextHint),
+              h(FileBadge, { kind }),
+            ),
+          )
+        } else if (code === 'workspace-file/too-large') {
+          body = h('div', { className: 'idea-preview-body' },
+            h('div', { className: 'idea-banner' }, COPY.readonlyLarge),
+            h(PreviewBody, { remote, sessionId, path }),
+          )
+        } else {
+          body = h('div', { className: 'idea-preview-body' },
+            h('div', { className: 'idea-empty' },
+              h(Icon, { name: 'file', size: 40 }),
+              h('div', { className: 'idea-empty-title' }, COPY.readFailed),
+              h('div', { className: 'idea-empty-hint' }, errorText(doc.error)),
+              h('button', { className: 'idea-btn idea-retry', onClick: reload }, COPY.retry),
+            ),
+          )
+        }
+      } else if (!ready) {
+        body = h('div', { className: 'idea-preview-body' }, h('div', { className: 'idea-note idea-note-center' }, COPY.empty))
+      } else if (mode === 'diff') {
+        body = h('div', { className: 'idea-preview-body' },
+          h(DiffView, {
+            cwd,
+            path,
+            revision,
+            onJump: (line) => {
+              if (!Number.isFinite(line)) return
+              setJump({ line, nonce: Date.now() })
+              setModeState('edit')
+            },
+          }),
+        )
+      } else if (kind.markdown) {
+        const isSplit = mode === 'split'
+        const previewText = isSplit ? deferredDraft : draft
+        if (mode === 'edit' || mode === 'split') {
+          const editor = h(Editor, {
+            value: draft,
+            onChange: (next) => {
+              setDraft(next)
+              setSaveStatus('dirty')
+              setSaveError(null)
+            },
+            language: 'markdown',
+            wrap,
+            onSave: save,
+            onCaret: setCaret,
+            placeholder: '# 开始书写 Markdown',
+            goto: jump,
+          })
+          if (!isSplit) {
+            body = h('div', { className: 'idea-preview-body' }, editor)
+          } else {
+            body = h('div', { className: 'idea-preview-body' },
+              h('div', { className: 'idea-split' },
+                h('div', { className: 'idea-pane' },
+                  h('div', { className: 'idea-pane-bar' }, COPY.edit),
+                  editor),
+                h('div', { className: 'idea-split-sep' }),
+                h('div', { className: 'idea-pane' },
+                  h('div', { className: 'idea-pane-bar' }, COPY.modePreview),
+                  h('div', { className: 'idea-scroll' },
+                    h(MarkdownBody, {
+                      text: previewText || COPY.emptyFile,
+                      path,
+                      openFile: onOpenFile,
+                    }))),
+              ),
+            )
+          }
+        } else {
+          body = h('div', { className: 'idea-preview-body' },
+            h('div', { className: 'idea-scroll' },
+              h(MarkdownBody, { text: draft || COPY.emptyFile, path, openFile: onOpenFile })),
+          )
+        }
+      } else if (mode === 'edit') {
+        body = h('div', { className: 'idea-preview-body' },
+          h(Editor, {
+            value: draft,
+            onChange: (next) => {
+              setDraft(next)
+              setSaveStatus('dirty')
+              setSaveError(null)
+            },
+            language: kind.language,
+            wrap,
+            onSave: save,
+            onCaret: setCaret,
+            placeholder: COPY.emptyFile,
+            goto: jump,
+          }),
+        )
+      } else {
+        body = h('div', { className: 'idea-preview-body' },
+          h(CodeReadView, { text: draft, language: kind.language, wrap }),
+        )
+      }
+
+      const statusbar = ready
+        ? h(StatusBar, {
+          path,
+          kind,
+          draft,
+          lineCount,
+          charCount,
+          caret,
+          dirty,
+          saveStatus,
+          saveError,
+          mode,
+        })
+        : null
+
+      return h(React.Fragment, null,
+        h('div', { className: 'idea-bar' },
+          treeHidden ? iconButton('menu', COPY.expandTree, onExpandTree) : null,
+          h(FileBadge, { kind }),
+          dirty ? h('span', { className: 'idea-dirty', title: COPY.unsaved }, '●') : null,
+          // The strip above already carries the file name; the bar keeps the
+          // breadcrumb (the name itself when the file sits at the root).
+          h('span', { className: 'idea-bar-path', title: path }, dir || name),
+          h('span', { className: 'idea-spacer' }),
+          ready ? h(ModeTabs, { options: modeOptions, value: mode, onChange: setMode }) : null,
+          ready ? iconButton('wrap', wrap ? COPY.wrapOn : COPY.wrapOff, () => onWrapChange(!wrap), {
+            'data-active': wrap ? '' : undefined,
+          }) : null,
+          h(FontControl, { offset: fontOffset, onChange: onFontOffsetChange }),
+          ready ? iconButton('save', COPY.save, save, {
+            disabled: !dirty || saveStatus === 'saving' ? true : undefined,
+            'data-dirty': dirty ? '' : undefined,
+          }) : null,
+          iconButton('refresh', COPY.refresh, reload),
+          iconButton('close', COPY.close, close),
+        ),
+        body,
+        statusbar,
+      )
+    }
+
+    /** Adds or promotes an open-file tab; a preview tab is single and replaceable. */
+    function mountTab(tabs, path, pin) {
+      const index = tabs.findIndex((tab) => tab.path === path)
+      if (index >= 0) {
+        if (!pin || !tabs[index].preview) return tabs
+        const copy = tabs.slice()
+        copy[index] = { path, preview: false }
+        return copy
+      }
+      if (!pin) {
+        const preview = tabs.findIndex((tab) => tab.preview)
+        if (preview >= 0) {
+          const copy = tabs.slice()
+          copy[preview] = { path, preview: true }
+          return copy
+        }
+      }
+      return [...tabs, { path, preview: !pin }]
+    }
+
+    /** The open-file strip above the editor: activate, close, drag to reorder. */
+    function FileTabs(props) {
+      const { tabs, activeId, onActivate, onClose, onMove } = props
+      const dragRef = useRef(null)
+      const [dragPath, setDragPath] = useState(null)
+      const [overPath, setOverPath] = useState(null)
+      if (!tabs || tabs.length === 0) return null
+      const drop = (target) => {
+        const from = dragRef.current
+        dragRef.current = null
+        setDragPath(null)
+        setOverPath(null)
+        if (from !== null && from !== target) onMove(from, target)
+      }
+      return h('div', {
+        className: 'idea-filetabs',
+        role: 'tablist',
+        'aria-label': COPY.fileTabsAria,
+        onDragLeave: (event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return
+          setOverPath(null)
+        },
+      },
+        tabs.map((tab) => {
+          const name = String(tab.path.split('/').pop() || tab.path)
+          const active = tab.path === activeId
+          return h('div', {
+            key: tab.path,
+            className: 'idea-filetab',
+            'data-active': active ? '' : undefined,
+            'data-preview': tab.preview ? '' : undefined,
+            'data-over': overPath === tab.path && dragPath !== tab.path ? '' : undefined,
+            'data-dragging': dragPath === tab.path ? '' : undefined,
+            draggable: true,
+            title: tab.path + '\n' + (tab.preview ? COPY.fileTabPreview : COPY.fileTabPin),
+            onDragStart: (event) => {
+              dragRef.current = tab.path
+              setDragPath(tab.path)
+              try {
+                event.dataTransfer.effectAllowed = 'move'
+                event.dataTransfer.setData('text/plain', tab.path)
+              } catch { /* older Chromium */ }
+            },
+            onDragEnter: () => {
+              if (dragRef.current === null || dragRef.current === tab.path) return
+              setOverPath(tab.path)
+            },
+            onDragOver: (event) => {
+              event.preventDefault()
+              try { event.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
+            },
+            onDrop: (event) => {
+              event.preventDefault()
+              drop(tab.path)
+            },
+            onDragEnd: () => {
+              dragRef.current = null
+              setDragPath(null)
+              setOverPath(null)
+            },
+          },
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              className: 'idea-filetab-name',
+              'aria-selected': active ? 'true' : 'false',
+              onClick: () => onActivate(tab.path),
+              onDoubleClick: () => onActivate(tab.path, { pin: true }),
+            }, name),
+            h('button', {
+              type: 'button',
+              className: 'idea-filetab-close',
+              title: COPY.fileTabClose,
+              'aria-label': COPY.fileTabClose + ': ' + tab.path,
+              draggable: false,
+              onMouseDown: (event) => event.stopPropagation(),
+              onClick: (event) => {
+                event.stopPropagation()
+                onClose(tab.path)
+              },
+            }, '×'),
+          )
+        }),
+      )
+    }
+
+    /** A draggable divider between two panes; double-click restores the default. */
+    function Splitter({ onPointerDown, onReset, title }) {
+      return h('div', {
+        className: 'idea-splitter',
+        role: 'separator',
+        'aria-orientation': 'vertical',
+        title,
+        onPointerDown,
+        onDoubleClick: onReset,
+      }, h('span', { className: 'idea-splitter-grip' }))
+    }
+
+    function EmptyPane({ treeHidden, onExpandTree }) {
+      return h(React.Fragment, null,
+        h('div', { className: 'idea-bar' },
+          treeHidden ? iconButton('menu', COPY.expandTree, onExpandTree) : null,
+          h('span', { className: 'idea-bar-title' }, COPY.preview),
+        ),
+        h('div', { className: 'idea-preview-body' },
+          h('div', { className: 'idea-empty' },
+            h(Icon, { name: 'file', size: 44 }),
+            h('div', { className: 'idea-empty-title' }, COPY.empty),
+            h('div', { className: 'idea-empty-hint' }, COPY.emptyHint),
+          ),
+        ),
+      )
+    }
+
+    /* ── stylesheet ──────────────────────────────────────────────────── */
+
+    const STYLE = `
+/* ── 护眼配色 ──────────────────────────────────────────────────────────
+   The whole shell runs on a warm paper ramp. The platform builds every
+   semantic alias (backgrounds, labels, borders, cards) from the neutral
+   scale, so redefining that scale here recolours the docked conversation,
+   the navigation sidebar and the composer too, without patching any host
+   component. Both themes read the same ramp from opposite ends: the light
+   theme takes the pale end, the dark theme the deep end, so the paper look
+   survives a theme switch. */
+#idea-shell-root {
+  --dsw-static-neutral-00: #fbf6e9;
+  --dsw-static-neutral-50: #f8f2e2;
+  --dsw-static-neutral-100: #e9debe;
+  --dsw-static-neutral-150: #e4d8b6;
+  --dsw-static-neutral-200: #dccea9;
+  --dsw-static-neutral-250: #d4c49a;
+  --dsw-static-neutral-300: #c9b98d;
+  --dsw-static-neutral-400: #ac9a6e;
+  --dsw-static-neutral-500: #92805a;
+  --dsw-static-neutral-550: #857450;
+  --dsw-static-neutral-600: #776747;
+  --dsw-static-neutral-700: #5e5136;
+  --dsw-static-neutral-800: #423925;
+  --dsw-static-neutral-850: #36301e;
+  --dsw-static-neutral-900: #2a2516;
+  --dsw-static-neutral-1000: #1e1a10;
+  --dsw-static-neutral-bluish-00: #fbf6e9;
+  --dsw-static-neutral-bluish-50: #f8f2e2;
+  --dsw-static-neutral-bluish-55: #f6efdd;
+  --dsw-static-neutral-bluish-60: #f5edd8;
+  --dsw-static-neutral-bluish-75: #f1e8cf;
+  --dsw-static-neutral-bluish-90: #ede3c5;
+  --dsw-static-neutral-bluish-100: #e9debe;
+  --dsw-static-neutral-bluish-150: #e4d8b6;
+  --dsw-static-neutral-bluish-200: #dccea9;
+  --dsw-static-neutral-bluish-300: #c9b98d;
+  --dsw-static-neutral-bluish-310: #c4b387;
+  --dsw-static-neutral-bluish-400: #ac9a6e;
+  --dsw-static-neutral-bluish-500: #92805a;
+  --dsw-static-neutral-bluish-600: #776747;
+  --dsw-static-neutral-bluish-700: #5e5136;
+  --dsw-static-neutral-bluish-750: #4e432c;
+  --dsw-static-neutral-bluish-800: #423925;
+  --dsw-static-neutral-bluish-850: #36301e;
+  --dsw-static-neutral-bluish-875: #2f2a1a;
+  --dsw-static-neutral-bluish-900: #2a2516;
+  --dsw-static-neutral-bluish-950: #221e11;
+  --dsw-static-neutral-bluish-1000: #1e1a10;
+  --dsh-background: var(--dsw-alias-bg-base, #fbf6e9);
+  --dsh-surface: var(--dsw-alias-bg-base, #fbf6e9);
+}
+#idea-shell-root {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  min-height: 0; overflow: hidden; color: inherit; font: inherit;
+  background: var(--dsw-alias-bg-base, #fbf6e9);
+}
+#idea-shell-root .idea-titlebar {
+  flex: 0 0 auto; -webkit-app-region: drag; background: transparent;
+}
+#idea-shell-root .idea-top {
+  display: flex; flex: 1 1 auto; min-height: 0; position: relative;
+}
+#idea-shell-root .idea-left {
+  display: flex; flex-direction: column; flex: 0 0 auto; min-width: 0; min-height: 0;
+  border-right: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+#idea-shell-root .idea-center {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0;
+  background: var(--dsw-alias-bg-base, transparent);
+}
+#idea-shell-root .idea-rail {
+  flex: 0 0 auto; width: ${LEFT_RAIL}px; display: flex; align-items: flex-start;
+  justify-content: center; padding-top: 6px;
+  border-right: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+#idea-shell-root .idea-bar {
+  display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
+  height: 32px; padding: 0 6px 0 8px; font-size: 12px; user-select: none;
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+#idea-shell-root .idea-bar-title {
+  font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 34%; flex: 0 0 auto;
+}
+#idea-shell-root .idea-bar-path {
+  color: color-mix(in srgb, currentColor 52%, transparent); font-size: 11px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  min-width: 0; flex: 0 1 auto;
+}
+#idea-shell-root .idea-spacer { flex: 1 1 auto; }
+#idea-shell-root .idea-dirty {
+  flex: 0 0 auto; color: #e0a44a; font-size: 8px; line-height: 1; padding: 0 1px;
+}
+#idea-shell-root .idea-btn {
+  flex: 0 0 auto; appearance: none; border: 1px solid transparent; background: transparent;
+  color: inherit; font: inherit; font-size: 11px; line-height: 1; cursor: pointer;
+  padding: 3px 6px; border-radius: 5px; opacity: .78;
+}
+#idea-shell-root .idea-btn:hover {
+  opacity: 1; background: color-mix(in srgb, currentColor 10%, transparent);
+}
+#idea-shell-root .idea-iconbtn {
+  display: flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; opacity: .72;
+}
+#idea-shell-root .idea-btn[data-active] {
+  opacity: 1; background: color-mix(in srgb, #b0742a 20%, transparent);
+  color: color-mix(in srgb, #b0742a 80%, currentColor);
+}
+#idea-shell-root .idea-btn:disabled { opacity: .3; cursor: default; }
+#idea-shell-root .idea-btn:disabled:hover { background: transparent; }
+#idea-shell-root .idea-btn[data-dirty]:not(:disabled) {
+  opacity: 1; color: #d99b3f;
+}
+#idea-shell-root .idea-btn[data-dirty]:not(:disabled):hover { background: color-mix(in srgb, #d99b3f 16%, transparent); }
+#idea-shell-root .idea-tabs {
+  display: flex; align-items: center; gap: 1px; padding: 2px;
+  border-radius: 6px; background: color-mix(in srgb, currentColor 6%, transparent);
+  flex: 0 0 auto;
+}
+#idea-shell-root .idea-tab {
+  appearance: none; border: 1px solid transparent; background: transparent;
+  color: inherit; font: inherit; font-size: 11px; line-height: 1; cursor: pointer;
+  padding: 4px 7px; border-radius: 4px; opacity: .62; white-space: nowrap;
+}
+#idea-shell-root .idea-tab:hover { opacity: .9; }
+#idea-shell-root .idea-tab[data-active] {
+  opacity: 1; color: inherit;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  border-color: color-mix(in srgb, currentColor 14%, transparent);
+}
+#idea-shell-root .idea-fontctl {
+  display: flex; align-items: center; gap: 0; flex: 0 0 auto;
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  border-radius: 5px; padding: 0; margin: 0 2px; opacity: .8;
+}
+#idea-shell-root .idea-fontbtn {
+  border: 0; padding: 3px 4px; font-size: 10px; border-radius: 4px;
+}
+#idea-shell-root .idea-fontlabel {
+  border: 0; background: transparent; color: inherit; font: inherit; font-size: 9.5px;
+  min-width: 18px; padding: 3px 1px; opacity: .58; cursor: pointer; text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+#idea-shell-root .idea-fontlabel:hover { opacity: 1; }
+#idea-shell-root .idea-ext {
+  flex: 0 0 auto; width: 18px; height: 18px; border-radius: 4px;
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: 8px; font-weight: 700; line-height: 18px; text-align: center;
+  letter-spacing: 0; color: color-mix(in srgb, currentColor 62%, transparent);
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  overflow: hidden;
+}
+#idea-shell-root .idea-ext[data-ext="md"], #idea-shell-root .idea-ext[data-ext="markdown"] { color: #b0742a; background: color-mix(in srgb, #b0742a 17%, transparent); }
+#idea-shell-root .idea-ext[data-ext="js"], #idea-shell-root .idea-ext[data-ext="json"], #idea-shell-root .idea-ext[data-ext="yaml"], #idea-shell-root .idea-ext[data-ext="yml"] { color: #b08a00; background: color-mix(in srgb, #d4a72c 18%, transparent); }
+#idea-shell-root .idea-ext[data-ext="ts"], #idea-shell-root .idea-ext[data-ext="tsx"] { color: #2f74c0; background: color-mix(in srgb, #2f74c0 17%, transparent); }
+#idea-shell-root .idea-ext[data-ext="css"], #idea-shell-root .idea-ext[data-ext="scss"], #idea-shell-root .idea-ext[data-ext="less"] { color: #a05ad6; background: color-mix(in srgb, #a05ad6 16%, transparent); }
+#idea-shell-root .idea-ext[data-ext="html"], #idea-shell-root .idea-ext[data-ext="htm"], #idea-shell-root .idea-ext[data-ext="xml"], #idea-shell-root .idea-ext[data-ext="svg"] { color: #d4703a; background: color-mix(in srgb, #d4703a 16%, transparent); }
+#idea-shell-root .idea-ext[data-ext="py"], #idea-shell-root .idea-ext[data-ext="java"], #idea-shell-root .idea-ext[data-ext="go"], #idea-shell-root .idea-ext[data-ext="rs"], #idea-shell-root .idea-ext[data-ext="c"], #idea-shell-root .idea-ext[data-ext="cpp"] { color: #3d8f8a; background: color-mix(in srgb, #3d8f8a 16%, transparent); }
+#idea-shell-root .idea-explorer-bar { padding-left: 6px; }
+#idea-shell-root .idea-explorer-tabs {
+  display: flex; align-items: center; gap: 2px; height: 100%; min-width: 0;
+  overflow: hidden;
+}
+#idea-shell-root .idea-explorer-tab {
+  appearance: none; border: 0; background: transparent; color: inherit; font: inherit;
+  font-size: 11.5px; height: 24px; padding: 0 8px; border-radius: 5px; cursor: pointer;
+  opacity: .58; white-space: nowrap; position: relative;
+}
+#idea-shell-root .idea-explorer-tab:hover { opacity: .9; background: color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-explorer-tab[data-active] {
+  opacity: 1; background: color-mix(in srgb, currentColor 9%, transparent);
+}
+#idea-shell-root .idea-explorer-tab[data-active]::after {
+  content: ''; position: absolute; left: 8px; right: 8px; bottom: 1px;
+  height: 2px; border-radius: 1px; background: #b0742a;
+}
+#idea-shell-root .idea-git {
+  flex: 1 1 auto; min-height: 0; overflow: auto; font-size: 12.5px;
+}
+#idea-shell-root .idea-git-head {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+  position: sticky; top: 0; z-index: 1;
+  background: var(--dsw-alias-bg-base, #fff);
+}
+#idea-shell-root .idea-git-branch {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+}
+#idea-shell-root .idea-git-branchicon { opacity: .55; }
+#idea-shell-root .idea-git-branchname {
+  font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-git-upstream {
+  opacity: .45; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0;
+}
+#idea-shell-root .idea-git-counts {
+  margin-left: auto; display: flex; align-items: center; gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+#idea-shell-root .idea-git-ahead { color: #3f9d5a; font-size: 10.5px; }
+#idea-shell-root .idea-git-behind { color: #d05a5a; font-size: 10.5px; }
+#idea-shell-root .idea-git-total {
+  min-width: 18px; padding: 1px 5px; border-radius: 8px; text-align: center;
+  font-size: 10.5px; background: color-mix(in srgb, currentColor 10%, transparent);
+}
+#idea-shell-root .idea-git-list { padding: 2px 0 10px; }
+#idea-shell-root .idea-git-section-title {
+  display: flex; align-items: center; gap: 6px; padding: 8px 10px 4px;
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; opacity: .55;
+}
+#idea-shell-root .idea-git-section-count { opacity: .7; font-variant-numeric: tabular-nums; }
+#idea-shell-root .idea-git-row {
+  display: flex; align-items: center; gap: 6px; width: 100%; height: 23px;
+  padding: 0 10px; border: 0; background: none; color: inherit; font: inherit;
+  font-size: 12.5px; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden;
+}
+#idea-shell-root .idea-git-row:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-git-row:disabled { cursor: default; opacity: .5; }
+#idea-shell-root .idea-git-row:disabled:hover { background: transparent; }
+#idea-shell-root .idea-git-code {
+  flex: 0 0 auto; width: 16px; text-align: center;
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: 10px; font-weight: 700;
+}
+#idea-shell-root .idea-git-code[data-code="?"] { color: color-mix(in srgb, currentColor 45%, transparent); }
+#idea-shell-root .idea-git-code[data-code*="U"] { color: #d05a5a; }
+#idea-shell-root .idea-git-code[data-code*="D"] { color: #d05a5a; }
+#idea-shell-root .idea-git-code[data-code*="A"] { color: #3f9d5a; }
+#idea-shell-root .idea-git-code[data-code*="R"] { color: #b0742a; }
+#idea-shell-root .idea-git-code[data-code*="M"] { color: #d99b3f; }
+#idea-shell-root .idea-git-name {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
+#idea-shell-root .idea-git-dir {
+  flex: 0 1 auto; min-width: 0; margin-left: 2px; font-size: 11px;
+  color: color-mix(in srgb, currentColor 45%, transparent);
+  overflow: hidden; text-overflow: ellipsis;
+}
+#idea-shell-root .idea-git-orig {
+  margin-left: auto; max-width: 40%; font-size: 10.5px; opacity: .45;
+  overflow: hidden; text-overflow: ellipsis;
+}
+#idea-shell-root .idea-git-state { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+#idea-shell-root .idea-tree {
+  flex: 1 1 auto; min-height: 0; overflow: auto; font-size: 12.5px;
+}
+#idea-shell-root .idea-row {
+  display: flex; align-items: center; gap: 4px; height: 22px; padding-right: 8px;
+  cursor: pointer; white-space: nowrap; overflow: hidden; user-select: none;
+}
+#idea-shell-root .idea-row:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-row[data-selected] {
+  background: color-mix(in srgb, #b0742a 22%, transparent);
+}
+#idea-shell-root .idea-row[data-dir] { font-weight: 500; }
+#idea-shell-root .idea-caret {
+  flex: 0 0 auto; width: 12px; text-align: center; opacity: .55; font-size: 8px;
+  transition: transform .12s ease;
+}
+#idea-shell-root .idea-caret[data-open] { transform: rotate(90deg); }
+#idea-shell-root .idea-diricon {
+  flex: 0 0 auto; width: 18px; display: flex; align-items: center; justify-content: center;
+  color: color-mix(in srgb, currentColor 55%, transparent);
+}
+#idea-shell-root .idea-name { overflow: hidden; text-overflow: ellipsis; }
+#idea-shell-root .idea-note {
+  padding: 10px; font-size: 12px; color: color-mix(in srgb, currentColor 58%, transparent);
+}
+#idea-shell-root .idea-note-center {
+  margin: auto; padding: 24px; font-size: 12.5px;
+}
+
+/* preview / editor frame */
+#idea-shell-root .idea-preview-body {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  overflow: hidden; position: relative;
+}
+#idea-shell-root .idea-scroll {
+  flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
+}
+#idea-shell-root .idea-empty {
+  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 9px; padding: 24px;
+  color: color-mix(in srgb, currentColor 55%, transparent); text-align: center;
+}
+#idea-shell-root .idea-empty svg { opacity: .3; }
+#idea-shell-root .idea-empty-title { font-size: 13px; font-weight: 500; color: color-mix(in srgb, currentColor 72%, transparent); }
+#idea-shell-root .idea-empty-hint { font-size: 11.5px; opacity: .68; max-width: 380px; line-height: 1.7; }
+#idea-shell-root .idea-banner {
+  flex: 0 0 auto; padding: 6px 12px; font-size: 11px; color: #d99b3f;
+  background: color-mix(in srgb, #d99b3f 10%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, #d99b3f 25%, transparent);
+}
+#idea-shell-root .idea-retry { margin-top: 4px; border-color: color-mix(in srgb, currentColor 22%, transparent); }
+
+/* status bar */
+#idea-shell-root .idea-statusbar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+  height: 24px; padding: 0 10px; font-size: 10.5px;
+  color: color-mix(in srgb, currentColor 52%, transparent);
+  background: color-mix(in srgb, currentColor 3%, transparent);
+  border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  user-select: none; overflow: hidden; white-space: nowrap;
+}
+#idea-shell-root .idea-stat { flex: 0 0 auto; }
+#idea-shell-root .idea-stat-path {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  direction: ltr; opacity: .8;
+}
+#idea-shell-root .idea-status[data-state="dirty"] { color: #d99b3f; }
+#idea-shell-root .idea-status[data-state="saving"] { color: #b0742a; }
+#idea-shell-root .idea-status[data-state="saved"] { color: color-mix(in srgb, #6d8a45 80%, currentColor); }
+#idea-shell-root .idea-status[data-state="error"] { color: #e06a6a; max-width: 42%; overflow: hidden; text-overflow: ellipsis; }
+
+/* code read view */
+#idea-shell-root .idea-codewrap {
+  display: flex; align-items: flex-start; min-width: max-content; min-height: 100%;
+}
+#idea-shell-root .idea-gutter {
+  flex: 0 0 auto; padding: 10px 8px 40px 12px; text-align: right;
+  color: color-mix(in srgb, currentColor 30%, transparent);
+  background: color-mix(in srgb, currentColor 3%, transparent);
+  border-right: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+  font-family: var(--dsh-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--idea-font-size, 14px); line-height: 1.6; user-select: none;
+  position: sticky; left: 0; z-index: 1;
+}
+#idea-shell-root .idea-gutter > div { will-change: transform; }
+#idea-shell-root .idea-gutter-edit {
+  position: static; overflow: hidden; align-self: stretch;
+  padding-top: 10px; padding-bottom: 40px;
+}
+#idea-shell-root .idea-code-layer {
+  margin: 0; flex: 1 1 auto; min-width: 0; padding: 10px 20px 40px;
+  font-family: var(--dsh-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--idea-font-size, 14px); line-height: 1.6; tab-size: 4;
+  white-space: pre; color: inherit;
+}
+#idea-shell-root .idea-line { min-height: 1.6em; white-space: pre; }
+#idea-shell-root .idea-code-layer[data-wrap] .idea-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+#idea-shell-root .idea-code {
+  margin: 0; padding: 8px 10px 16px;
+  font-size: var(--dsh-code-font-size, 12px);
+  font-family: var(--dsh-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  line-height: 1.5; tab-size: 4; white-space: pre; color: inherit;
+}
+#idea-shell-root .idea-code .idea-ln {
+  display: inline-block; width: 3.2em; margin-right: 11px; text-align: right;
+  color: color-mix(in srgb, currentColor 38%, transparent); user-select: none;
+}
+#idea-shell-root .idea-code[data-wrap] { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* editor */
+#idea-shell-root .idea-editwrap {
+  flex: 1 1 auto; min-height: 0; display: flex; align-items: stretch;
+  background: transparent;
+}
+#idea-shell-root .idea-textarea {
+  flex: 1 1 auto; min-width: 0; min-height: 0; width: 100%; box-sizing: border-box;
+  margin: 0; padding: 10px 20px 40px; border: 0; outline: none; resize: none;
+  background: transparent; color: inherit; caret-color: #b0742a;
+  font-family: var(--dsh-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--idea-font-size, 14px); line-height: 1.6; tab-size: 4;
+  white-space: pre; overflow: auto; overscroll-behavior: contain;
+}
+#idea-shell-root .idea-textarea[data-wrap] { white-space: pre-wrap; overflow-wrap: anywhere; }
+#idea-shell-root .idea-textarea::selection { background: color-mix(in srgb, #b0742a 36%, transparent); }
+#idea-shell-root .idea-textarea::placeholder { color: color-mix(in srgb, currentColor 32%, transparent); }
+
+/* split */
+#idea-shell-root .idea-split { flex: 1 1 auto; min-height: 0; display: flex; }
+#idea-shell-root .idea-pane {
+  flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+}
+#idea-shell-root .idea-split-sep {
+  flex: 0 0 1px; background: color-mix(in srgb, currentColor 12%, transparent);
+}
+#idea-shell-root .idea-pane-bar {
+  flex: 0 0 auto; height: 24px; display: flex; align-items: center; padding: 0 12px;
+  font-size: 10px; letter-spacing: .04em; text-transform: uppercase;
+  color: color-mix(in srgb, currentColor 38%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+  user-select: none;
+}
+
+/* markdown */
+#idea-shell-root .idea-doc {
+  font-size: var(--idea-font-size, 14px); line-height: 1.78;
+  max-width: var(--dsh-chat-content-width, 760px); margin: 0 auto;
+  padding: 26px 40px 96px; word-wrap: break-word; overflow-wrap: break-word;
+}
+#idea-shell-root .idea-doc > :first-child { margin-top: 0; }
+#idea-shell-root .idea-doc h1,
+#idea-shell-root .idea-doc h2,
+#idea-shell-root .idea-doc h3,
+#idea-shell-root .idea-doc h4,
+#idea-shell-root .idea-doc h5,
+#idea-shell-root .idea-doc h6 {
+  font-weight: 650; line-height: 1.4; margin: 1.45em 0 .6em; color: inherit;
+  scroll-margin-top: 16px;
+}
+#idea-shell-root .idea-doc h1 { font-size: 1.6em; padding-bottom: .32em; border-bottom: 1px solid color-mix(in srgb, currentColor 13%, transparent); }
+#idea-shell-root .idea-doc h2 { font-size: 1.32em; }
+#idea-shell-root .idea-doc h3 { font-size: 1.14em; }
+#idea-shell-root .idea-doc h4 { font-size: 1.02em; }
+#idea-shell-root .idea-doc h5, #idea-shell-root .idea-doc h6 { font-size: 1em; color: color-mix(in srgb, currentColor 78%, transparent); }
+#idea-shell-root .idea-doc p { margin: .72em 0; }
+#idea-shell-root .idea-doc a {
+  color: #b0742a; text-decoration: none;
+  border-bottom: 1px solid color-mix(in srgb, #b0742a 32%, transparent);
+}
+#idea-shell-root .idea-doc a:hover { border-bottom-color: currentColor; }
+#idea-shell-root .idea-doc strong { font-weight: 650; }
+#idea-shell-root .idea-doc code {
+  font-family: var(--dsh-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: .88em; padding: .16em .38em; border-radius: 4px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 6%, transparent);
+}
+#idea-shell-root .idea-doc ul, #idea-shell-root .idea-doc ol { margin: .6em 0; padding-left: 1.55em; }
+#idea-shell-root .idea-doc li { margin: .24em 0; }
+#idea-shell-root .idea-doc li > p { margin: .25em 0; }
+#idea-shell-root .idea-doc li > ul, #idea-shell-root .idea-doc li > ol { margin: .2em 0; }
+#idea-shell-root .idea-doc li input[type="checkbox"] {
+  margin: 0 .45em 0 0; vertical-align: -1px; pointer-events: none;
+}
+#idea-shell-root .idea-doc blockquote {
+  margin: 1em 0; padding: .1em 0 .1em 15px;
+  border-left: 3px solid color-mix(in srgb, #b0742a 52%, transparent);
+  color: color-mix(in srgb, currentColor 76%, transparent);
+}
+#idea-shell-root .idea-doc blockquote > :first-child { margin-top: 0; }
+#idea-shell-root .idea-doc blockquote > :last-child { margin-bottom: 0; }
+#idea-shell-root .idea-doc hr {
+  border: 0; border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  margin: 1.8em 0;
+}
+#idea-shell-root .idea-doc table {
+  border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%;
+  margin: 1em 0; font-size: .96em;
+}
+#idea-shell-root .idea-doc th, #idea-shell-root .idea-doc td {
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  padding: 6px 11px; vertical-align: top;
+}
+#idea-shell-root .idea-doc th {
+  background: color-mix(in srgb, currentColor 5%, transparent); font-weight: 600;
+}
+#idea-shell-root .idea-doc img { max-width: 100%; border-radius: 6px; }
+#idea-shell-root .idea-img-fallback {
+  display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: .9em;
+  color: color-mix(in srgb, currentColor 55%, transparent);
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+#idea-shell-root .idea-frontmatter {
+  margin: 0 0 1.2em; padding: 10px 14px; border-radius: 7px;
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: .82em; line-height: 1.55; color: color-mix(in srgb, currentColor 55%, transparent);
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+  white-space: pre-wrap;
+}
+/* markdown fenced code */
+#idea-shell-root .idea-md-codeblock { margin: 1em 0; }
+#idea-shell-root .idea-md-codehead {
+  display: flex; align-items: center; justify-content: space-between;
+  height: 24px; padding: 0 4px 0 12px; font-size: 10px;
+  color: color-mix(in srgb, currentColor 42%, transparent);
+  text-transform: lowercase; letter-spacing: .03em; user-select: none;
+}
+#idea-shell-root .idea-copybtn {
+  appearance: none; border: 0; background: transparent; color: inherit; font: inherit;
+  font-size: 10px; cursor: pointer; padding: 3px 6px; border-radius: 4px; opacity: .8;
+}
+#idea-shell-root .idea-copybtn:hover { background: color-mix(in srgb, currentColor 10%, transparent); opacity: 1; }
+#idea-shell-root .idea-md-pre {
+  margin: 0; padding: 12px 14px; border-radius: 8px; overflow: auto;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: .86em; line-height: 1.55; tab-size: 4;
+}
+#idea-shell-root .idea-md-pre code { background: transparent; border: 0; padding: 0; font-size: 1em; }
+#idea-shell-root .idea-md-pre .idea-line { white-space: pre; }
+
+/* dock / navigation (unchanged frame) */
+#idea-shell-root .idea-dock {
+  display: flex; flex-direction: column; flex: 0 0 auto; min-height: 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}
+#idea-shell-root .idea-dock-body { flex: 1 1 auto; min-height: 0; display: flex; }
+#idea-shell-root .idea-dock-body > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+#idea-shell-root .idea-dock-body > .idea-nav {
+  flex: 0 0 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  overflow: hidden; background: color-mix(in srgb, currentColor 3%, transparent);
+  border-right: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+#idea-shell-root .idea-nav > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+/* The navigation column keeps one footer affordance: the shipped New Session
+   row and the panel launcher rail fold into the "…" menu, so the bottom-left
+   of the drawer is a single entry point instead of four scattered ones. */
+#idea-shell-root .idea-nav > .idea-nav-body {
+  flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;
+}
+#idea-shell-root .idea-nav > .idea-nav-body > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+#idea-shell-root .idea-nav-body [data-sidebar-scrollport] > nav[aria-label] { display: none !important; }
+#idea-shell-root .idea-nav-body [class*="panelList"] { display: none !important; }
+#idea-shell-root .idea-nav-body [class*="newSession"] { display: none !important; }
+#idea-shell-root .idea-dock-body > .idea-nav > .idea-nav-more {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-start;
+  padding: 2px 4px; border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+}
+#idea-shell-root .idea-more-btn {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  height: 24px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent;
+  color: inherit; font: inherit; font-size: 12px; cursor: pointer; opacity: .78;
+}
+#idea-shell-root .idea-more-btn:hover { opacity: 1; background: color-mix(in srgb, currentColor 9%, transparent); }
+#idea-shell-root .idea-more-btn[aria-expanded="true"] { opacity: 1; background: color-mix(in srgb, currentColor 12%, transparent); }
+#idea-shell-root .idea-more-dots { font-size: 13px; line-height: 1; letter-spacing: 1px; }
+#idea-shell-root .idea-more-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#idea-shell-root .idea-more-menu {
+  min-width: 172px; max-width: 288px; padding: 4px; border-radius: 8px;
+  background: var(--dsh-surface, canvas); color: inherit;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .22);
+  display: flex; flex-direction: column; gap: 1px;
+}
+#idea-shell-root .idea-more-row {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 5px 8px; border: 0; border-radius: 5px; background: transparent;
+  color: inherit; font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; opacity: .9;
+}
+#idea-shell-root .idea-more-row:hover { background: color-mix(in srgb, currentColor 10%, transparent); opacity: 1; }
+#idea-shell-root .idea-more-plus { width: 12px; text-align: center; opacity: .6; }
+#idea-shell-root .idea-more-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#idea-shell-root .idea-more-empty { padding: 6px 8px; font-size: 12px; opacity: .55; }
+#idea-shell-root .idea-dock-body > .idea-navrail {
+  flex: 0 0 auto; width: ${NAV_RAIL}px; display: flex; justify-content: center;
+  padding-top: 4px; border-right: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+#idea-shell-root .idea-dock-main {
+  flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0;
+}
+#idea-shell-root .idea-dock-main > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+/* The tab strip heads the conversation column: no left padding so the tabs
+   line up with the chat area instead of the dock edge. */
+#idea-shell-root .idea-dock-main > .idea-dock-bar {
+  flex: 0 0 auto; padding-left: 0; padding-right: 4px;
+}
+#idea-shell-root .idea-dock-main > .idea-dock-conversation {
+  flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; min-width: 0;
+}
+#idea-shell-root .idea-dock-conversation > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+#idea-shell-root .idea-dock-bar { cursor: default; }
+#idea-shell-root .idea-bottom-seat { flex: 0 0 auto; display: flex; flex-direction: column; }
+/* Draggable dividers: a 6px hit strip with a grip pill. The neighbouring
+   pane already draws its border, so the strip stays quiet until hover. */
+#idea-shell-root .idea-splitter {
+  flex: 0 0 6px; align-self: stretch; position: relative; z-index: 15;
+  cursor: col-resize; touch-action: none; -webkit-app-region: no-drag;
+  background: transparent;
+}
+#idea-shell-root .idea-splitter::before {
+  content: ''; position: absolute; top: 0; bottom: 0; left: 50%; width: 2px;
+  transform: translateX(-50%); background: transparent;
+  transition: background .12s ease;
+}
+#idea-shell-root .idea-splitter-grip {
+  position: absolute; top: 50%; left: 50%; width: 6px; height: 30px;
+  transform: translate(-50%, -50%); border-radius: 3px; opacity: .38;
+  background: color-mix(in srgb, currentColor 24%, transparent);
+  transition: opacity .12s ease, background .12s ease;
+}
+#idea-shell-root .idea-splitter:hover::before,
+#idea-shell-root .idea-splitter[data-active]::before {
+  background: #b0742a;
+}
+#idea-shell-root .idea-splitter:hover .idea-splitter-grip,
+#idea-shell-root .idea-splitter[data-active] .idea-splitter-grip {
+  opacity: 1; background: color-mix(in srgb, #b0742a 78%, transparent);
+}
+#idea-shell-root .idea-dock-body > .idea-splitter { flex: 0 0 6px; min-width: 0; }
+#idea-shell-root .idea-drag-v {
+  flex: 0 0 6px; margin-bottom: -3px; cursor: row-resize;
+  background: transparent; position: relative; z-index: 6;
+}
+#idea-shell-root .idea-drag-v:hover {
+  background: color-mix(in srgb, #b0742a 45%, transparent);
+}
+/* Unified diff in the 变更 tab: a sticky hunk header, then clickable rows. */
+#idea-shell-root .idea-diffview { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+#idea-shell-root .idea-diffbar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  height: 28px; padding: 0 10px; font-size: 11px; overflow: hidden;
+  color: color-mix(in srgb, currentColor 58%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+  user-select: none;
+}
+#idea-shell-root .idea-diffcode {
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+#idea-shell-root .idea-diffbranch {
+  flex: 0 0 auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: color-mix(in srgb, currentColor 74%, transparent);
+}
+#idea-shell-root .idea-diffplus { color: #6d8a45; }
+#idea-shell-root .idea-diffminus { color: #c2604e; }
+#idea-shell-root .idea-diffhint {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-diffscroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+#idea-shell-root .idea-diffhunk { border-bottom: 1px solid color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-diffhead {
+  position: sticky; top: 0; z-index: 2; cursor: pointer;
+  display: flex; align-items: baseline; gap: 8px; padding: 3px 10px;
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: 11px; color: color-mix(in srgb, #b0742a 80%, currentColor);
+  background: color-mix(in srgb, #b0742a 10%, var(--dsw-alias-bg-base, Canvas));
+}
+#idea-shell-root .idea-diffhead:hover { background: color-mix(in srgb, #b0742a 20%, transparent); }
+#idea-shell-root .idea-diffrow {
+  display: grid; grid-template-columns: 46px 46px 14px minmax(0, 1fr);
+  align-items: baseline; cursor: pointer;
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: var(--idea-font-size, 14px); line-height: 1.6;
+}
+#idea-shell-root .idea-diffrow:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-diffrow[data-type="add"] { background: color-mix(in srgb, #6d8a45 13%, transparent); }
+#idea-shell-root .idea-diffrow[data-type="del"] { background: color-mix(in srgb, #c2604e 14%, transparent); }
+#idea-shell-root .idea-diffrow[data-type="add"]:hover { background: color-mix(in srgb, #6d8a45 24%, transparent); }
+#idea-shell-root .idea-diffrow[data-type="del"]:hover { background: color-mix(in srgb, #c2604e 26%, transparent); }
+#idea-shell-root .idea-diffln {
+  padding: 0 6px; text-align: right; user-select: none;
+  font-size: 11.5px; color: color-mix(in srgb, currentColor 34%, transparent);
+}
+#idea-shell-root .idea-diffmark {
+  text-align: center; user-select: none;
+  color: color-mix(in srgb, currentColor 50%, transparent);
+}
+#idea-shell-root .idea-diffrow[data-type="add"] .idea-diffmark { color: #6d8a45; }
+#idea-shell-root .idea-diffrow[data-type="del"] .idea-diffmark { color: #c2604e; }
+#idea-shell-root .idea-difftext {
+  min-width: 0; padding: 0 12px 0 2px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+#idea-shell-root .idea-diffempty {
+  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 10px; font-size: 12.5px;
+  color: color-mix(in srgb, currentColor 58%, transparent);
+}
+#idea-shell-root .idea-overlay {
+  position: absolute; inset: 0; z-index: 40; pointer-events: none;
+}
+#idea-shell-root .idea-overlay > * { pointer-events: auto; }
+#idea-shell-root .idea-drawer-mask {
+  position: absolute; inset: 0; z-index: 50; background: rgb(0 0 0 / .28);
+}
+#idea-shell-root .idea-drawer {
+  position: absolute; top: 0; bottom: 0; left: 0; z-index: 51; width: 320px;
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--dsh-background, Canvas);
+  border-right: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  box-shadow: 0 8px 30px rgb(0 0 0 / .22);
+}
+#idea-shell-root .idea-drawer > * { flex: 1 1 auto; min-height: 0; }
+#idea-shell-root .idea-rightpane {
+  position: absolute; top: 0; bottom: 0; right: 0; z-index: 45;
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--dsh-background, Canvas);
+  border-left: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  box-shadow: -8px 0 24px rgb(0 0 0 / .16);
+}
+#idea-shell-root .idea-rightpane > * { flex: 1 1 auto; min-height: 0; }
+
+/* syntax colors (light) */
+#idea-shell-root .tok-k { color: #cf222e; }
+#idea-shell-root .tok-s { color: #0a3069; }
+#idea-shell-root .tok-c { color: #6e7781; font-style: italic; }
+#idea-shell-root .tok-n { color: #0550ae; }
+#idea-shell-root .tok-f { color: #8250df; }
+#idea-shell-root .tok-t { color: #953800; }
+#idea-shell-root .tok-tag { color: #116329; }
+#idea-shell-root .tok-a { color: #0550ae; }
+#idea-shell-root .tok-p { color: color-mix(in srgb, currentColor 60%, transparent); }
+body[data-ds-dark-theme] #idea-shell-root .tok-k { color: #ff7b72; }
+body[data-ds-dark-theme] #idea-shell-root .tok-s { color: #a5d6ff; }
+body[data-ds-dark-theme] #idea-shell-root .tok-c { color: #8b949e; }
+body[data-ds-dark-theme] #idea-shell-root .tok-n { color: #79c0ff; }
+body[data-ds-dark-theme] #idea-shell-root .tok-f { color: #d2a8ff; }
+body[data-ds-dark-theme] #idea-shell-root .tok-t { color: #ffa657; }
+body[data-ds-dark-theme] #idea-shell-root .tok-tag { color: #7ee787; }
+body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
+
+/* The shipped brand row duplicates the product mark; the tree header already
+   carries the workspace identity, so the 60px logo block is dead space here. */
+#idea-shell-root .idea-nav [class*="logoRow"] { display: none !important; }
+
+/* Session-opened previews and the docked conversation both use the full
+   width of the center/dock columns. The conversation width is a CSS variable
+   set on [data-conversation-content]; the inline width controls are hidden
+   because the idea-shell column is no longer user-resizable. */
+#idea-shell-root .idea-dock [data-conversation-content] {
+  --dsh-chat-user-width: 100% !important;
+  --dsh-chat-content-width: 100% !important;
+  --dsh-composer-card-max-width: 100% !important;
+  --dsh-composer-side-clearance: 0px !important;
+  --dsh-composer-dock-inset: 0px !important;
+}
+#idea-shell-root .idea-dock [data-conversation-content] *:has(> [data-chat-flow]) {
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+#idea-shell-root .idea-dock [data-conversation-content] [class*="widthHandle"] { display: none !important; }
+
+#idea-shell-root .idea-session-tabs {
+  display: flex; align-items: center; gap: 2px; min-width: 0; flex: 0 1 auto;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+}
+#idea-shell-root .idea-session-tabs::-webkit-scrollbar { display: none; }
+#idea-shell-root .idea-session-tabwrap {
+  position: relative; display: inline-flex; align-items: center;
+  flex: 0 0 auto; max-width: 190px; min-width: 0;
+}
+#idea-shell-root .idea-session-tab {
+  flex: 0 1 auto; min-width: 0; max-width: 190px;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border: 1px solid transparent; border-radius: 5px;
+  font: inherit; font-size: 12px; line-height: 18px;
+  color: var(--dsh-alias-label-secondary, inherit);
+  background: transparent; cursor: pointer;
+}
+#idea-shell-root .idea-tab-name {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-session-tab:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-session-tabwrap[data-active] .idea-session-tab {
+  color: var(--dsh-alias-label-primary, inherit);
+  background: var(--dsh-alias-bg-layer-1, color-mix(in srgb, currentColor 5%, transparent));
+  border-color: var(--dsh-alias-border-l2, transparent);
+}
+#idea-shell-root .idea-tab-dot {
+  flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%;
+  background: currentColor; opacity: .55;
+}
+#idea-shell-root .idea-tab-dot[data-state="done"] { background: #6d8a45; opacity: 1; box-shadow: 0 0 0 2px color-mix(in srgb, #6d8a45 22%, transparent); }
+#idea-shell-root .idea-tab-dot[data-state="running"] {
+  background: #b0742a; opacity: 1; animation: idea-tab-pulse 1.1s ease-in-out infinite;
+}
+@keyframes idea-tab-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .28; } }
+#idea-shell-root .idea-tab-close {
+  position: absolute; right: 2px; top: 50%; transform: translateY(-50%);
+  width: 15px; height: 15px; padding: 0; border: 0; border-radius: 4px;
+  display: grid; place-items: center;
+  font: inherit; font-size: 12px; line-height: 1;
+  color: var(--dsh-alias-label-secondary, inherit);
+  background: var(--dsh-alias-bg-layer-1, #fff); cursor: pointer;
+  opacity: 0; pointer-events: none; transition: opacity .12s ease;
+}
+#idea-shell-root .idea-session-tabwrap:hover .idea-tab-close,
+#idea-shell-root .idea-tab-close:focus-visible { opacity: .62; pointer-events: auto; }
+#idea-shell-root .idea-tab-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 16%, transparent); }
+#idea-shell-root .idea-session-tabwrap { cursor: grab; }
+#idea-shell-root .idea-session-tabwrap:active { cursor: grabbing; }
+#idea-shell-root .idea-session-tabwrap[data-dragging] { opacity: .4; }
+#idea-shell-root .idea-session-tabwrap[data-over] .idea-session-tab {
+  border-color: #b0742a;
+  background: color-mix(in srgb, #b0742a 14%, transparent);
+}
+
+/* Open-file strip above the editor. A preview tab is italic and is the one
+   that yields to the next single click in the tree; pinned tabs stay. */
+#idea-shell-root .idea-filetabs {
+  display: flex; align-items: stretch; gap: 1px; flex: 0 0 auto;
+  min-height: 29px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin;
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+#idea-shell-root .idea-filetabs::-webkit-scrollbar { height: 5px; }
+#idea-shell-root .idea-filetab {
+  position: relative; display: inline-flex; align-items: center; flex: 0 0 auto;
+  max-width: 210px; min-width: 0; padding: 0 3px 0 9px;
+  border-right: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  color: var(--dsh-alias-label-secondary, inherit);
+  font-size: 12px; line-height: 27px; cursor: grab; user-select: none;
+}
+#idea-shell-root .idea-filetab:active { cursor: grabbing; }
+#idea-shell-root .idea-filetab[data-active] {
+  color: var(--dsh-alias-label-primary, inherit);
+  background: var(--dsh-alias-bg-base, #fbf6e9);
+  box-shadow: inset 0 2px 0 #b0742a;
+}
+#idea-shell-root .idea-filetab[data-preview] .idea-filetab-name { font-style: italic; }
+#idea-shell-root .idea-filetab[data-over] { box-shadow: inset 2px 0 0 #b0742a; }
+#idea-shell-root .idea-filetab[data-dragging] { opacity: .45; }
+#idea-shell-root .idea-filetab-name {
+  min-width: 0; max-width: 180px; padding: 0; border: 0; background: transparent;
+  color: inherit; font: inherit; cursor: inherit;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-filetab-close {
+  flex: 0 0 auto; width: 15px; height: 15px; margin-left: 2px; padding: 0;
+  border: 0; border-radius: 4px; display: grid; place-items: center;
+  font: inherit; font-size: 12px; line-height: 1; color: inherit;
+  background: transparent; cursor: pointer; opacity: 0; transition: opacity .12s ease;
+}
+#idea-shell-root .idea-filetab:hover .idea-filetab-close,
+#idea-shell-root .idea-filetab-close:focus-visible { opacity: .6; }
+#idea-shell-root .idea-filetab-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 16%, transparent); }
+`
+
+    /* ── shell plugin ────────────────────────────────────────────────── */
+
+    return {
+      inject: ['slots', 'theme', 'sessions', 'remote', 'remote.workspaceFiles'],
+      apply(ctx) {
+        const remote = ctx.remote
+        const tree = createTreeStore(remote)
+
+        // Session file links are addressed through sidebarRight. The shipped
+        // column previews them read-only on the right; this shell routes the
+        // same address into its own editable center workspace instead. The
+        // signal lets the React root follow a click without owning the service.
+        const centerPreview = {
+          value: null,
+          listeners: new Set(),
+          offer(entry) {
+            this.value = entry
+            for (const listener of [...this.listeners]) listener()
+          },
+        }
+
+        // Replace the navigation controller's file entry point. Other kinds
+        // (browser, guide, terminal) still travel through the shipped column.
+        // This plugin owns the layout service the sidebar and workspace need,
+        // so those services must be awaited lazily: injecting them up front
+        // would deadlock every plugin waiting for `layout`.
+        ctx.inject(['sidebarRight'], (scope) => {
+          try {
+            const service = scope.sidebarRight
+            const original = service.openResource
+            if (typeof original !== 'function') return
+            const intercepted = function (address, options) {
+              const file = previewAddressFile(address)
+              if (file) {
+                const kind = fileKind(file.path)
+                if (!kind.image && !BINARY_PREVIEW_EXTS.has(kind.ext)) {
+                  centerPreview.offer({
+                    sessionId: file.sessionId,
+                    path: file.path,
+                    line: options && options.params && options.params.line ? options.params.line : null,
+                    token: Date.now() + Math.random(),
+                  })
+                  return
+                }
+              }
+              return original.apply(this, arguments)
+            }
+            service.openResource = intercepted
+            scope.effect(() => () => {
+              if (service.openResource === intercepted) service.openResource = original
+            }, 'idea-shell: restore sidebarRight.openResource')
+          } catch (cause) {
+            console.warn('[idea-shell] cannot route file previews to the center pane', cause)
+          }
+        })
+
+        // Session-tab navigation also depends on the layout service through
+        // uiWorkspace, so resolve it after activation as well.
+        let openWorkspaceSession = null
+        let startWorkspaceSession = null
+        ctx.inject(['uiWorkspace'], (scope) => {
+          openWorkspaceSession = (sessionId) => scope.uiWorkspace.openSession(sessionId)
+          startWorkspaceSession = (workspaceId) => scope.uiWorkspace.startSession(workspaceId)
+          scope.effect(() => () => {
+            openWorkspaceSession = null
+            startWorkspaceSession = null
+          }, 'idea-shell: uiWorkspace navigation')
+        })
+
+        // The tab markers come from uiSession.sessionStatus (running /
+        // completionUnread). The service arrives after activation, so the
+        // shell subscribes to this holder instead of capturing it at render.
+        const tabsServices = { status: null, listeners: new Set() }
+        const publishTabsServices = () => {
+          for (const listener of [...tabsServices.listeners]) {
+            try { listener() } catch (cause) { console.error('[idea-shell] tab service listener failed', cause) }
+          }
+        }
+        ctx.inject(['uiSession'], (scope) => {
+          const service = scope.uiSession
+          if (service && service.sessionStatus) tabsServices.status = service.sessionStatus
+          scope.effect(() => () => {
+            tabsServices.status = null
+            publishTabsServices()
+          }, 'idea-shell: uiSession status')
+          publishTabsServices()
+        })
+
+        // ── theme presenter (ui-layout used to own this; without it the token
+        //    variables, dark palette attribute and font axes never reach the DOM)
+        const FONT_SIZE_VARIABLES = {
+          text: '--dsh-content-font-size',
+          code: '--dsh-code-font-size',
+          terminal: '--dsh-terminal-font-size',
+        }
+        const FONT_FAMILY_VARIABLES = {
+          text: '--dsh-font-family-text',
+          code: '--dsh-font-family-code',
+          terminal: '--dsh-font-family-terminal',
+        }
+        const presenter = {
+          appliedTokens: [],
+          themeColorMeta: null,
+          apply(snapshot) {
+            if (!snapshot || !snapshot.active) return
+            const scheme = snapshot.active.colorScheme
+            document.documentElement.style.colorScheme = scheme
+            document.documentElement.setAttribute('data-ds-theme-source', snapshot.preference === 'system' ? 'system' : scheme)
+            const body = document.body
+            if (scheme === 'dark') body.setAttribute('data-ds-dark-theme', '')
+            else body.removeAttribute('data-ds-dark-theme')
+            for (const [role, name] of Object.entries(FONT_SIZE_VARIABLES)) {
+              if (snapshot.fontSizes && snapshot.fontSizes[role] !== undefined) {
+                body.style.setProperty(name, `${snapshot.fontSizes[role]}px`)
+              }
+            }
+            for (const [role, name] of Object.entries(FONT_FAMILY_VARIABLES)) {
+              const list = snapshot.fontFamilies?.[role]
+              if (typeof list !== 'string') continue
+              if (list === '') body.style.removeProperty(name)
+              else body.style.setProperty(name, list)
+            }
+            for (const name of this.appliedTokens) body.style.removeProperty(name)
+            this.appliedTokens = []
+            for (const [name, value] of Object.entries(snapshot.active.tokens ?? {})) {
+              body.style.setProperty(name, String(value))
+              this.appliedTokens.push(name)
+            }
+            if (!this.themeColorMeta) {
+              const meta = document.createElement('meta')
+              meta.name = 'theme-color'
+              this.themeColorMeta = meta
+            }
+            this.themeColorMeta.content = getComputedStyle(body).backgroundColor
+            if (!this.themeColorMeta.isConnected) document.head.append(this.themeColorMeta)
+          },
+          dispose() {
+            document.documentElement.style.removeProperty('color-scheme')
+            document.documentElement.removeAttribute('data-ds-theme-source')
+            const body = document.body
+            body.removeAttribute('data-ds-dark-theme')
+            for (const name of Object.values(FONT_SIZE_VARIABLES)) body.style.removeProperty(name)
+            for (const name of Object.values(FONT_FAMILY_VARIABLES)) body.style.removeProperty(name)
+            for (const name of this.appliedTokens) body.style.removeProperty(name)
+            this.appliedTokens = []
+            this.themeColorMeta?.remove()
+          },
+        }
+
+        // ── ctx.layout replacement (panel selection, drawer, right sidebar)
+        const listeners = new Set()
+        let snapshot = {
+          activePanelId: null,
+          drawer: false,
+          rightbar: { shown: false, width: 0, fullscreen: false },
+        }
+        let navigation = new AbortController()
+        const emit = (next) => {
+          snapshot = next
+          for (const listener of [...listeners]) listener()
+        }
+        const eligible = (panelId) => ctx.slots
+          .entries('main')
+          .some((entry) => entry.options && entry.options.key === panelId)
+        const layout = {
+          panelInfo: {
+            getSnapshot: () => snapshot,
+            subscribe: (listener) => {
+              listeners.add(listener)
+              return () => listeners.delete(listener)
+            },
+          },
+          selectPanel(panelId) {
+            if (panelId !== null && !eligible(panelId)) {
+              throw new Error(`layout.selectPanel: main panel "${panelId}" is not registered`)
+            }
+            navigation.abort()
+            navigation = new AbortController()
+            emit({ ...snapshot, activePanelId: panelId })
+          },
+          beginNavigation() {
+            navigation.abort()
+            navigation = new AbortController()
+            return navigation.signal
+          },
+          toggleSidebar() {
+            emit({ ...snapshot, drawer: !snapshot.drawer })
+          },
+          setDrawer(open) {
+            if (snapshot.drawer === Boolean(open)) return
+            emit({ ...snapshot, drawer: Boolean(open) })
+          },
+          openRightbar(track, fullscreen) {
+            emit({
+              ...snapshot,
+              drawer: false,
+              rightbar: {
+                shown: true,
+                width: snapshot.rightbar.width > 0 ? snapshot.rightbar.width : Math.max(320, Math.round(window.innerWidth * 0.42)),
+                fullscreen: Boolean(fullscreen),
+                track: Boolean(track),
+              },
+            })
+          },
+          closeRightbar() {
+            emit({ ...snapshot, rightbar: { ...snapshot.rightbar, shown: false, fullscreen: false, track: false } })
+          },
+          dispose() {
+            navigation.abort()
+          },
+        }
+
+        const styleElement = document.createElement('style')
+        styleElement.setAttribute('data-idea-shell', '')
+        styleElement.textContent = STYLE
+        document.head.append(styleElement)
+
+        ctx.effect(() => () => styleElement.remove(), 'idea-shell: stylesheet')
+
+        // Eye-care is owned here now (the old @local/eye-care bundle only
+        // painted the overlay and registered the composer pill). The overlay
+        // is document-level, so it lives outside the root slot and is cleaned
+        // up with this plugin.
+        eyeCare.on = readEyeCare()
+        const eyeOverlay = document.createElement('div')
+        eyeOverlay.id = 'idea-eye-overlay'
+        eyeOverlay.setAttribute('aria-hidden', 'true')
+        eyeOverlay.style.cssText = [
+          'position:fixed', 'inset:0', 'pointer-events:none', 'z-index:2147482000',
+          'background:#ffb454', 'opacity:0.18', 'mix-blend-mode:multiply',
+          'display:' + (eyeCare.on ? 'block' : 'none'),
+        ].join(';')
+        document.body.appendChild(eyeOverlay)
+        const syncEyeOverlay = () => { eyeOverlay.style.display = eyeCare.on ? 'block' : 'none' }
+        eyeCare.listeners.add(syncEyeOverlay)
+        ctx.effect(() => () => {
+          eyeCare.listeners.delete(syncEyeOverlay)
+          eyeOverlay.remove()
+        }, 'idea-shell: eye-care overlay')
+
+        // Keep the pill in the shipped composer dock, the same seat the old
+        // bundle used, so the control stays under the input box.
+        ctx.effect(() => ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock',
+          id: 'idea-eye-care',
+          order: 40,
+        }, EyeCarePill)), 'idea-shell: eye-care pill')
+
+        ctx.effect(() => {
+          const presenterEffect = (() => {
+            try {
+              presenter.apply(ctx.theme.getTheme())
+              const off = ctx.on('theme/change', (next) => presenter.apply(next))
+              return () => {
+                off()
+                presenter.dispose()
+              }
+            } catch (cause) {
+              console.error('[idea-shell] theme presenter failed', cause)
+              return () => presenter.dispose()
+            }
+          })()
+          ctx.reflect.provide('layout', layout)
+          ctx.slots.provideRoot({ hooks: { panelInfo: layout.panelInfo } })
+          return () => {
+            presenterEffect()
+          }
+        }, 'idea-shell: layout service + theme presenter')
+
+        // ── the navigation column's single "More" launcher
+        // The shipped sidebar pins its global panel launchers (plugins,
+        // scheduled tasks… ) above the session list and keeps New Session in
+        // its own row, which spreads four separate entries across the column.
+        // This frame folds all of them into one bottom-left "…" menu: the rows
+        // are read from the very slot the sidebar would have rendered, so a
+        // panel added by any other plugin shows up here without extra wiring.
+        const panelEntries = { version: 0, listeners: new Set(), cache: [] }
+        const readPanelEntries = () => {
+          let entries = []
+          try {
+            entries = ctx.slots.entriesOfSlot('sidebar.panellist').map((entry) => {
+              const options = entry.options || {}
+              const id = typeof options.id === 'string' ? options.id : ''
+              if (!id) return null
+              let label = options.label
+              if (typeof label === 'function') {
+                try { label = label() } catch { label = null }
+              }
+              return {
+                id,
+                order: typeof options.order === 'number' ? options.order : 0,
+                label: typeof label === 'string' && label.trim() !== '' ? label : id,
+              }
+            }).filter(Boolean)
+          } catch (cause) {
+            console.warn('[idea-shell] cannot read sidebar.panellist', cause)
+            entries = []
+          }
+          entries.sort((a, b) => a.order - b.order)
+          panelEntries.cache = entries
+          panelEntries.version += 1
+          for (const listener of [...panelEntries.listeners]) {
+            try { listener() } catch (cause) { console.error('[idea-shell] more-menu listener failed', cause) }
+          }
+        }
+        ctx.effect(() => {
+          try {
+            return ctx.slots.subscribe('sidebar.panellist', readPanelEntries)
+          } catch (cause) {
+            console.warn('[idea-shell] cannot subscribe to sidebar.panellist', cause)
+            return () => {}
+          }
+        }, 'idea-shell: panel entries')
+        readPanelEntries()
+
+        /** Rows the sidebar plugin is not publishing (slot not declared yet, or
+         *  the sidebar plugin is disabled): keeps the menu useful regardless. */
+        const FALLBACK_PANELS = [
+          { id: 'plugins', label: COPY.pluginPanel },
+          { id: 'schedules', label: COPY.schedulePanel },
+        ]
+
+        function NavMore(props) {
+          const [open, setOpen] = useState(false)
+          const [position, setPosition] = useState(null)
+          const buttonRef = useRef(null)
+          const version = useSyncExternalStore(
+            useCallback((listener) => {
+              panelEntries.listeners.add(listener)
+              return () => { panelEntries.listeners.delete(listener) }
+            }, []),
+            () => panelEntries.version,
+            () => 0,
+          )
+          const panels = useMemo(() => {
+            const list = panelEntries.cache.slice()
+            return list.length > 0 ? list : FALLBACK_PANELS
+          }, [version])
+          const close = useCallback(() => {
+            setOpen(false)
+            setPosition(null)
+          }, [])
+          useEffect(() => {
+            if (!open) return undefined
+            const onKey = (event) => {
+              if (event.key === 'Escape') { event.stopPropagation(); close() }
+            }
+            const onDown = (event) => {
+              const target = event.target
+              if (buttonRef.current && target instanceof Node && buttonRef.current.contains(target)) return
+              if (target instanceof Element && target.closest('[data-idea-more-menu]') !== null) return
+              close()
+            }
+            document.addEventListener('keydown', onKey, true)
+            document.addEventListener('mousedown', onDown, true)
+            return () => {
+              document.removeEventListener('keydown', onKey, true)
+              document.removeEventListener('mousedown', onDown, true)
+            }
+          }, [open, close])
+          const toggle = () => {
+            if (open) { close(); return }
+            const rect = buttonRef.current ? buttonRef.current.getBoundingClientRect() : null
+            setPosition(rect
+              ? { left: Math.round(rect.left), bottom: Math.round((window.innerHeight || 800) - rect.top + 6) }
+              : { left: 12, bottom: 48 })
+            setOpen(true)
+          }
+          const newSession = () => {
+            close()
+            try {
+              if (startWorkspaceSession !== null) startWorkspaceSession()
+              else console.warn('[idea-shell] uiWorkspace is not ready yet')
+            } catch (cause) {
+              console.error('[idea-shell] new session failed', cause)
+            }
+          }
+          const openPanel = (id) => {
+            close()
+            try {
+              layout.selectPanel(id)
+              if (typeof props.onPanelOpened === 'function') props.onPanelOpened()
+            } catch (cause) {
+              console.error('[idea-shell] panel select failed', cause)
+            }
+          }
+          const rows = [
+            h('button', {
+              key: 'new-session',
+              type: 'button',
+              role: 'menuitem',
+              className: 'idea-more-row',
+              onClick: newSession,
+            },
+            h('span', { className: 'idea-more-plus', 'aria-hidden': 'true' }, '+'),
+            h('span', { className: 'idea-more-label' }, COPY.newSession)),
+            ...panels.map((panel) => h('button', {
+              key: panel.id,
+              type: 'button',
+              role: 'menuitem',
+              className: 'idea-more-row',
+              title: panel.label,
+              onClick: () => openPanel(panel.id),
+            },
+            h('span', { className: 'idea-more-plus', 'aria-hidden': 'true' }, '·'),
+            h('span', { className: 'idea-more-label' }, panel.label))),
+          ]
+          if (panels.length === 0) {
+            rows.push(h('div', { key: 'empty', className: 'idea-more-empty' }, COPY.noEntries))
+          }
+          return h('div', { className: 'idea-nav-more' },
+            h('button', {
+              ref: buttonRef,
+              type: 'button',
+              className: 'idea-more-btn',
+              title: COPY.navMoreTitle,
+              'aria-label': COPY.navMoreTitle,
+              'aria-haspopup': 'menu',
+              'aria-expanded': open ? 'true' : 'false',
+              onClick: toggle,
+            },
+            h('span', { className: 'idea-more-dots', 'aria-hidden': 'true' }, '…'),
+            h('span', { className: 'idea-more-text' }, COPY.navMore)),
+            open
+              ? h('div', {
+                className: 'idea-more-menu',
+                'data-idea-more-menu': '',
+                role: 'menu',
+                style: {
+                  position: 'fixed',
+                  left: (position ? position.left : 12) + 'px',
+                  bottom: (position ? position.bottom : 48) + 'px',
+                  zIndex: 2147482000,
+                },
+              }, rows)
+              : null,
+          )
+        }
+
+        function IdeaShell(props) {
+          const { renderSlot } = props
+          const panelHook = props.usePanelInfo ?? NO_PANEL_INFO
+          const sessionsHook = props.useSessions ?? useNoSessions
+          const info = panelHook((value) => value)
+          const panelId = info?.activePanelId ?? null
+          const sessionId = sessionsHook((state) => pickActive(state)?.id ?? null)
+          const cwd = sessionsHook((state) => pickActive(state)?.cwd ?? null)
+
+          const initial = useMemo(() => readLayout(), [])
+          const [left, setLeft] = useState(() => clamp(initial?.left ?? LEFT_DEFAULT, LEFT_MIN, LEFT_MAX))
+          const [treeHidden, setTreeHidden] = useState(Boolean(initial?.treeHidden))
+          const [dockHeight, setDockHeight] = useState(() => (
+            Number.isFinite(initial?.dock)
+              ? initial.dock
+              : Math.round((window.innerHeight || 800) * DOCK_RATIO)
+          ))
+          const [navWidth, setNavWidth] = useState(() => clamp(initial?.nav ?? NAV_DEFAULT, NAV_MIN, NAV_MAX))
+          const [navHidden, setNavHidden] = useState(Boolean(initial?.navHidden))
+          const [selected, setSelected] = useState(null)
+          const [tabs, setTabs] = useState([])
+          const [fontOffset, setFontOffset] = useState(() => readNumberPreference(FONT_KEY, 0))
+          const [wrap, setWrap] = useState(() => readPreference(WRAP_KEY, '0') === '1')
+          const [mdMode, setMdMode] = useState(() => {
+            const stored = readPreference(MD_MODE_KEY, 'preview')
+            return stored === 'edit' || stored === 'split' ? stored : 'preview'
+          })
+          const [codeMode, setCodeMode] = useState(() => (readPreference(CODE_MODE_KEY, 'read') === 'edit' ? 'edit' : 'read'))
+          const [view, setView] = useState(() => (readPreference(EXPLORER_VIEW_KEY, 'files') === 'git' ? 'git' : 'files'))
+          const [gitNonce, setGitNonce] = useState(0)
+          const [diffTarget, setDiffTarget] = useState(null)
+          const dirtyRef = useRef(false)
+          const [incomingPreview, setIncomingPreview] = useState(null)
+
+          // A file link clicked in the conversation is offered by the
+          // sidebarRight interception above; show it in the center workspace.
+          useEffect(() => {
+            const read = () => setIncomingPreview(centerPreview.value)
+            centerPreview.listeners.add(read)
+            read()
+            return () => { centerPreview.listeners.delete(read) }
+          }, [])
+
+          useEffect(() => {
+            if (!incomingPreview) return
+            centerPreview.value = null
+            setIncomingPreview(null)
+            if (incomingPreview.sessionId !== sessionId) return
+            if (dirtyRef.current && !window.confirm(COPY.discard)) return
+            dirtyRef.current = false
+            setTreeHidden(false)
+            setTabs((previous) => mountTab(previous, incomingPreview.path, true))
+            setSelected(incomingPreview.path)
+            try { layout.closeRightbar() } catch {}
+          }, [incomingPreview, sessionId])
+
+          const switchSession = useCallback((nextId) => {
+            if (!nextId || nextId === sessionId) return
+            if (dirtyRef.current && !window.confirm(COPY.discard)) return
+            dirtyRef.current = false
+            try {
+              if (openWorkspaceSession !== null) openWorkspaceSession(nextId)
+              else console.warn('[idea-shell] uiWorkspace is not ready yet')
+            } catch (cause) {
+              console.error('[idea-shell] session switch failed', cause)
+            }
+          }, [sessionId])
+
+          // Closing a tab only detaches it from the strip; the Session stays
+          // in the workspace and regains a tab when it is opened again.
+          const hideSessionTab = useCallback((id, neighbourId) => {
+            if (!id || id !== sessionId) return
+            if (neighbourId && neighbourId !== id) switchSession(neighbourId)
+          }, [sessionId, switchSession])
+
+          // Re-render when the uiSession status store shows up after mount.
+          const [, setTabsServiceRevision] = useState(0)
+          useEffect(() => {
+            const bump = () => setTabsServiceRevision((value) => value + 1)
+            tabsServices.listeners.add(bump)
+            bump()
+            return () => { tabsServices.listeners.delete(bump) }
+          }, [])
+
+          useEffect(() => {
+            saveLayout({ left, dock: dockHeight, treeHidden, nav: navWidth, navHidden })
+          }, [left, dockHeight, treeHidden, navWidth, navHidden])
+
+          // Switching conversations keeps the files that are open: the strip
+          // belongs to the editor, not to one conversation's address.
+          useEffect(() => {
+            dirtyRef.current = false
+          }, [sessionId])
+
+          const onLeftStart = useCallback(() => left, [left])
+          const onLeftMove = useCallback((start, dx) => {
+            setLeft(clamp(start + dx, LEFT_MIN, LEFT_MAX))
+          }, [])
+          const onDockStart = useCallback(() => dockHeight, [dockHeight])
+          const onDockMove = useCallback((start, _dx, dy) => {
+            setDockHeight(Math.max(DOCK_MIN, start - dy))
+          }, [])
+          const leftHandle = useDrag(onLeftStart, onLeftMove)
+          const dockHandle = useDrag(onDockStart, onDockMove, 'y')
+          const navHandle = useDrag(() => navWidth, (start, dx) => {
+            setNavWidth(clamp(start + dx, NAV_MIN, NAV_MAX))
+          })
+
+          const changeFontOffset = useCallback((next) => {
+            const value = clamp(next, FONT_MIN_OFFSET, FONT_MAX_OFFSET)
+            setFontOffset(value)
+            savePreference(FONT_KEY, value)
+          }, [])
+
+          const changeWrap = useCallback((next) => {
+            setWrap(next)
+            savePreference(WRAP_KEY, next ? '1' : '0')
+          }, [])
+
+          const changeMdMode = useCallback((next) => {
+            setMdMode(next)
+            savePreference(MD_MODE_KEY, next)
+          }, [])
+
+          const changeCodeMode = useCallback((next) => {
+            setCodeMode(next)
+            savePreference(CODE_MODE_KEY, next)
+          }, [])
+
+          const changeView = useCallback((next) => {
+            setView(next)
+            savePreference(EXPLORER_VIEW_KEY, next)
+          }, [])
+
+          const openFile = useCallback((next, options) => {
+            if (!next) return
+            const wantsDiff = Boolean(options && options.diff)
+            const pin = Boolean(options && options.pin)
+            if (next === selected) {
+              // Still honour the request when the file is already open.
+              if (pin) setTabs((previous) => mountTab(previous, next, true))
+              if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
+              return
+            }
+            if (dirtyRef.current && !window.confirm(COPY.discard)) return
+            dirtyRef.current = false
+            setTabs((previous) => mountTab(previous, next, pin))
+            setSelected(next)
+            if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
+          }, [selected])
+
+          /** Activation from the strip itself: switches without adding a tab. */
+          const activateTab = useCallback((next, options) => {
+            if (!next) return
+            if (options && options.pin) setTabs((previous) => mountTab(previous, next, true))
+            if (next === selected) return
+            if (dirtyRef.current && !window.confirm(COPY.discard)) return
+            dirtyRef.current = false
+            setSelected(next)
+          }, [selected])
+
+          const closeTab = useCallback((target) => {
+            const index = tabs.findIndex((tab) => tab.path === target)
+            if (index < 0) return
+            if (target === selected && dirtyRef.current && !window.confirm(COPY.discard)) return
+            const rest = tabs.filter((tab) => tab.path !== target)
+            dirtyRef.current = false
+            setTabs(rest)
+            if (target !== selected) return
+            const neighbour = rest[index] || rest[index - 1] || null
+            setSelected(neighbour ? neighbour.path : null)
+          }, [tabs, selected])
+
+          const moveTab = useCallback((fromPath, toPath) => {
+            setTabs((previous) => {
+              const from = previous.findIndex((tab) => tab.path === fromPath)
+              const to = previous.findIndex((tab) => tab.path === toPath)
+              if (from < 0 || to < 0) return previous
+              const next = previous.slice()
+              next.splice(to, 0, next.splice(from, 1)[0])
+              return next
+            })
+          }, [])
+
+          const closeFile = useCallback(() => {
+            if (selected) closeTab(selected)
+          }, [selected, closeTab])
+
+          const markDirty = useCallback((value) => {
+            dirtyRef.current = Boolean(value)
+          }, [])
+
+          const windowsTitlebar = typeof document !== 'undefined'
+            && document.documentElement.hasAttribute('data-windows-titlebar')
+
+          const height = window.innerHeight || 0
+          const dock = clamp(dockHeight, DOCK_MIN, Math.max(DOCK_MIN, height - TOP_MIN))
+          const leftWidth = treeHidden ? 0 : left
+
+          const conversation = renderSlot('main', {}, { entryKey: panelId ?? 'conversation' })
+          const overlays = renderSlot('shell.overlay', {})
+          const bottomSeat = renderSlot('shell.bottom', {})
+          const rail = h('div', { className: 'idea-rail' },
+            h('button', {
+              className: 'idea-btn',
+              title: COPY.expandTree,
+              onClick: () => setTreeHidden(false),
+            }, '›'),
+          )
+
+          const treePane = h('div', {
+            className: 'idea-left',
+            style: { width: leftWidth },
+          },
+            h('div', { className: 'idea-bar idea-explorer-bar' },
+              h('div', { className: 'idea-explorer-tabs', role: 'tablist', 'aria-label': COPY.files },
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'idea-explorer-tab',
+                  'data-active': view === 'files' ? '' : undefined,
+                  'aria-selected': view === 'files' ? 'true' : 'false',
+                  onClick: () => changeView('files'),
+                }, COPY.files),
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'idea-explorer-tab',
+                  'data-active': view === 'git' ? '' : undefined,
+                  'aria-selected': view === 'git' ? 'true' : 'false',
+                  onClick: () => changeView('git'),
+                }, COPY.git),
+              ),
+              h('span', { className: 'idea-spacer' }),
+              h('button', {
+                className: 'idea-btn idea-iconbtn',
+                title: view === 'git' ? COPY.git + ' — ' + COPY.refresh : COPY.refresh,
+                onClick: () => {
+                  if (view === 'git') setGitNonce((value) => value + 1)
+                  else tree.refresh(sessionId, ROOT)
+                },
+              }, h(Icon, { name: 'refresh' })),
+              h('button', {
+                className: 'idea-btn idea-iconbtn',
+                title: COPY.collapseTree,
+                onClick: () => setTreeHidden(true),
+              }, h(Icon, { name: 'chevron' })),
+            ),
+            view === 'git'
+              ? h(GitStatusPanel, {
+                cwd,
+                refreshToken: gitNonce,
+                onOpen: (next) => openFile(next, { diff: true, pin: true }),
+              })
+              : !sessionId
+                ? h('div', { className: 'idea-note' }, COPY.noWorkspace)
+                : !cwd
+                  ? h('div', { className: 'idea-note' }, COPY.noWorkspace)
+                  : h('div', { className: 'idea-tree', role: 'tree' },
+                    h(TreeList, {
+                      store: tree,
+                      sessionId,
+                      path: ROOT,
+                      depth: 0,
+                      selected,
+                      onOpen: openFile,
+                    }),
+                  ),
+          )
+
+          const fontStyle = {
+            '--idea-font-size': 'calc(var(--dsh-content-font-size, 14px) + ' + fontOffset + 'px)',
+          }
+
+          const previewPane = h('div', { className: 'idea-center', style: fontStyle },
+            h(FileTabs, {
+              tabs,
+              activeId: selected,
+              onActivate: activateTab,
+              onClose: closeTab,
+              onMove: moveTab,
+            }),
+            selected && sessionId && cwd
+              ? h(FileWorkspace, {
+                key: sessionId + ':' + selected,
+                remote,
+                sessionId,
+                cwd,
+                path: selected,
+                treeHidden,
+                onExpandTree: () => setTreeHidden(false),
+                onClose: closeFile,
+                onOpenFile: openFile,
+                onDirtyChange: markDirty,
+                mdMode,
+                onMdModeChange: changeMdMode,
+                codeMode,
+                onCodeModeChange: changeCodeMode,
+                wrap,
+                onWrapChange: changeWrap,
+                fontOffset,
+                onFontOffsetChange: changeFontOffset,
+                diffHint: diffTarget && diffTarget.path === selected ? diffTarget.nonce : 0,
+                onSaved: () => setGitNonce((value) => value + 1),
+              })
+              : h(EmptyPane, { treeHidden, onExpandTree: () => setTreeHidden(false) }),
+          )
+
+          const rightbar = info?.rightbar?.shown
+            ? h('aside', {
+              className: 'idea-rightpane',
+              style: { width: info.rightbar.width || 420 },
+            }, renderSlot('rightbar', {
+              width: info.rightbar.width || 420,
+              viewportWidth: window.innerWidth,
+              canShow: true,
+            }))
+            : null
+
+          const renderNav = () => {
+            try {
+              return renderSlot('sidebar', { collapsed: false, width: navWidth, drawer: true })
+            } catch (cause) {
+              console.error('[idea-shell] sidebar slot failed', cause)
+              return h('div', { className: 'idea-note' }, '侧边栏加载失败: ' + String(cause && cause.message ? cause.message : cause))
+            }
+          }
+
+          const navPane = navHidden
+            ? h('div', { className: 'idea-navrail' },
+              h('button', {
+                className: 'idea-btn',
+                title: COPY.expandNav,
+                onClick: () => setNavHidden(false),
+              }, '☰'),
+            )
+            : h('aside', { className: 'idea-nav', style: { width: navWidth } },
+              h('div', { className: 'idea-nav-body' }, renderNav()),
+              // One footer affordance instead of a scattered launcher row.
+              h(NavMore, {
+                onPanelOpened: () => setDockHeight((value) => (
+                  Math.max(value, Math.round((window.innerHeight || 800) * 0.62))
+                )),
+              }),
+            )
+
+          // The tab strip lives inside the conversation column, so its left
+          // edge lines up with the chat area rather than the dock's left edge.
+          const dockPane = h('section', {
+            className: 'idea-dock',
+            style: { height: dock },
+          },
+            h('div', { className: 'idea-dock-body' },
+              navPane,
+              navHidden ? null : h(Splitter, {
+                onPointerDown: navHandle,
+                onReset: () => setNavWidth(NAV_DEFAULT),
+                title: COPY.resizeNav,
+              }),
+              h('div', { className: 'idea-dock-main' },
+                h('div', { className: 'idea-bar idea-dock-bar', 'aria-label': COPY.tabsAria },
+                  h(SessionTabs, {
+                    useSessions: sessionsHook,
+                    activeId: sessionId,
+                    onSwitch: switchSession,
+                    onRemoved: hideSessionTab,
+                    statusStore: tabsServices.status,
+                  }),
+                  // A global panel opened from the "…" menu takes over the
+                  // dock; this chip is the way back to the conversation.
+                  panelId !== null
+                    ? h('button', {
+                      className: 'idea-btn',
+                      title: COPY.backToChat,
+                      onClick: () => { try { layout.selectPanel(null) } catch (cause) { console.error('[idea-shell] back to chat failed', cause) } },
+                    }, '✕ ' + COPY.backToChat)
+                    : null,
+                  h('span', { className: 'idea-spacer' }),
+                  h('button', {
+                    className: 'idea-btn',
+                    title: navHidden ? COPY.expandNav : COPY.collapseNav,
+                    onClick: () => setNavHidden(!navHidden),
+                  }, navHidden ? '☰' : '‹'),
+                ),
+                h('div', { className: 'idea-dock-conversation' }, conversation),
+              ),
+            ),
+          )
+
+          return h('div', { id: 'idea-shell-root' },
+            windowsTitlebar ? h('div', { className: 'idea-titlebar', style: { height: 34 } }) : null,
+            h('div', { className: 'idea-top' },
+              treeHidden ? rail : treePane,
+              treeHidden ? null : h(Splitter, {
+                onPointerDown: leftHandle,
+                onReset: () => setLeft(LEFT_DEFAULT),
+                title: COPY.resizeTree,
+              }),
+              previewPane,
+              rightbar,
+            ),
+            bottomSeat ? h('div', { className: 'idea-bottom-seat' }, bottomSeat) : null,
+            h('div', { className: 'idea-drag-v', onPointerDown: dockHandle }),
+            dockPane,
+            h('div', { className: 'idea-overlay' }, overlays),
+          )
+        }
+
+        ctx.effect(() => ctx.slots.register({
+          name: 'root',
+          children: {
+            sidebar: { kind: 'single', scope: 'root' },
+            main: { kind: 'keyed', scope: 'root' },
+            rightbar: { kind: 'single', scope: 'root' },
+            'shell.bottom': { kind: 'single', scope: 'root' },
+            'shell.overlay': { kind: 'list', scope: 'root' },
+            'shell.leading': { kind: 'single', scope: 'root' },
+          },
+        }, IdeaShell), 'idea-shell: root frame')
+      },
+    }
+  },
+})

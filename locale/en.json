@@ -1,0 +1,4 @@
+{
+  "title": "IDEA layout",
+  "description": "Replaces the DSH session page with a three-pane workbench: the current workspace's file tree on the left, the selected file's content in the middle, and the conversation docked along the bottom."
+}

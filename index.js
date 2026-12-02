@@ -1,0 +1,470 @@
+/**
+ * Host half of the IDEA shell bundle.
+ *
+ * The layout itself is a pure browser-side composition, but the center pane is
+ * an editor, and DSH's generated workspace-files Remote is read-only (changes /
+ * list / read / readBytes / search / stat). Saving therefore needs one Host
+ * route of its own:
+ *
+ *   POST /idea-shell/api/write   { root, path, content } -> { ok: true, value: { bytes } }
+ *
+ * The version-control tab also needs the real repository state, which lives
+ * outside the workspace Remote:
+ *
+ *   GET /idea-shell/api/git?root=<workspace> -> { ok: true, value: GitSnapshot }
+ *
+ * Clicking a changed file opens the diff for it, which is a third route:
+ *
+ *   GET /idea-shell/api/diff?root=<workspace>&path=<workspace file>
+ *     -> { ok: true, value: FileDiff }
+ *
+ * FileDiff is the parsed unified diff (hunks with old/new line numbers, so the
+ * client can send the caret to the changed line) plus the porcelain state, an
+ * untracked flag and a binary flag.
+
+ * Both routes are fenced like every other plugin route (the Host's connection
+ * admission, falling back to a same-origin check) and confine every operation
+ * to the workspace root the page names.
+ */
+import { execFile } from 'node:child_process'
+import { promises as fsp } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+
+const PREFIX = '/idea-shell/api'
+/** Upper bound for one save body: the editor never sends more than this. */
+const MAX_BODY_BYTES = 12 * 1024 * 1024
+
+function writeJson(res, status, value) {
+  const body = JSON.stringify(value)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  })
+  res.end(body)
+}
+
+function failure(res, status, code, message) {
+  writeJson(res, status, { ok: false, error: { code, message } })
+}
+
+async function readBody(req) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > MAX_BODY_BYTES) throw new Error('body too large')
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/** True when `target` is `root` itself or sits below it. */
+function inside(root, target) {
+  return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep)
+}
+
+/** Run one git command in `root`; rejects with the process error (with stderr). */
+function runGit(root, args) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile('git', ['-C', root, ...args], {
+      cwd: root,
+      timeout: 8000,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+      encoding: 'utf8',
+    }, (error, stdout, stderr) => {
+      if (error) {
+        error.stderr = typeof stderr === 'string' ? stderr : ''
+        rejectPromise(error)
+        return
+      }
+      resolvePromise(stdout)
+    })
+  })
+}
+
+/** Parse the `## branch...upstream [ahead N, behind M]` header of porcelain v1. */
+function parseBranchHeader(header) {
+  let text = String(header ?? '').trim()
+  let ahead = 0
+  let behind = 0
+  const trailing = text.match(/\[([^\]]+)\]\s*$/)
+  if (trailing) {
+    text = text.slice(0, trailing.index).trim()
+    const aheadMatch = trailing[1].match(/ahead\s+(\d+)/)
+    const behindMatch = trailing[1].match(/behind\s+(\d+)/)
+    if (aheadMatch) ahead = Number(aheadMatch[1])
+    if (behindMatch) behind = Number(behindMatch[1])
+  }
+  let branch = text
+  let upstream = null
+  const dots = text.indexOf('...')
+  if (dots > 0) {
+    branch = text.slice(0, dots)
+    upstream = text.slice(dots + 3)
+  }
+  return { branch, upstream, ahead, behind }
+}
+
+/**
+ * Parse `git status --porcelain=v1 -z --branch` records. Rename/copy records
+ * carry the original path as the following NUL-separated field.
+ */
+function parseGitStatus(output, rootPath, top) {
+  const records = String(output ?? '').split('\0')
+  const entries = []
+  let header = ''
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index]
+    if (record === '') continue
+    if (record.startsWith('## ')) {
+      header = record.slice(3)
+      continue
+    }
+    if (record.length < 4) continue
+    const x = record[0]
+    const y = record[1]
+    const repoPath = record.slice(3)
+    let origPath = null
+    if ('RC'.includes(x) || 'RC'.includes(y)) {
+      origPath = records[index + 1] ?? null
+      if (origPath !== null) index += 1
+    }
+    const absolute = join(top, repoPath)
+    let rel = relative(rootPath, absolute)
+    const outside = rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)
+    rel = outside ? repoPath : rel.split(sep).join('/')
+    entries.push({
+      x,
+      y,
+      path: repoPath.split(sep).join('/'),
+      origPath: origPath === null ? null : origPath.split(sep).join('/'),
+      rel,
+      outside,
+    })
+  }
+  return { ...parseBranchHeader(header), entries }
+}
+
+/** Read one snapshot for the version-control tab. */
+async function gitSnapshot(rootPath) {
+  const top = (await runGit(rootPath, ['rev-parse', '--show-toplevel'])).trim()
+  const status = await runGit(rootPath, [
+    'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all',
+  ])
+  return { isRepo: true, root: top, cwd: rootPath, ...parseGitStatus(status, rootPath, top) }
+}
+
+/* ── diffs ───────────────────────────────────────────────────────────── */
+
+/** Diff payload limits: the client renders hunks, so keep them bounded. */
+const MAX_DIFF_LINES = 20000
+const MAX_UNTRACKED_BYTES = 2 * 1024 * 1024
+
+/** A NUL byte in the opening block means git would call this binary too. */
+function looksBinary(buffer) {
+  return buffer.subarray(0, 8192).includes(0)
+}
+
+/**
+ * Parse a unified diff into hunks that carry both line numbers, so a click on
+ * a row can address the same line in the editor. Anything before the first
+ * hunk header is ignored: the client already knows which file it shows.
+ */
+function parseUnifiedDiff(text) {
+  const hunks = []
+  let current = null
+  let oldLine = 0
+  let newLine = 0
+  let added = 0
+  let removed = 0
+  let truncated = false
+  const rows = String(text ?? '').split('\n')
+  for (let index = 0; index < rows.length; index += 1) {
+    const raw = rows[index]
+    if (raw.startsWith('@@')) {
+      const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$/.exec(raw)
+      if (!header) {
+        current = null
+        continue
+      }
+      oldLine = Number(header[1])
+      newLine = Number(header[3])
+      current = {
+        header: raw,
+        section: header[5] ?? '',
+        oldStart: Number(header[1]),
+        oldLines: header[2] === undefined ? 1 : Number(header[2]),
+        newStart: Number(header[3]),
+        newLines: header[4] === undefined ? 1 : Number(header[4]),
+        lines: [],
+      }
+      hunks.push(current)
+      continue
+    }
+    if (!current) continue
+    if (raw.startsWith('\\')) continue
+    const sign = raw.slice(0, 1)
+    if (sign !== ' ' && sign !== '+' && sign !== '-') {
+      current = null
+      continue
+    }
+    if (current.lines.length >= MAX_DIFF_LINES) {
+      truncated = true
+      continue
+    }
+    const body = raw.slice(1)
+    if (sign === '+') {
+      current.lines.push({ type: 'add', text: body, oldLine: null, newLine })
+      newLine += 1
+      added += 1
+    } else if (sign === '-') {
+      current.lines.push({ type: 'del', text: body, oldLine, newLine: null })
+      oldLine += 1
+      removed += 1
+    } else {
+      current.lines.push({ type: 'ctx', text: body, oldLine, newLine })
+      oldLine += 1
+      newLine += 1
+    }
+  }
+  return { hunks, added, removed, truncated }
+}
+
+/** Untracked files have no HEAD side: every line is an addition. */
+function wholeFileDiff(text) {
+  const lines = String(text).replace(/\r\n/g, '\n').split('\n')
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  const kept = lines.slice(0, MAX_DIFF_LINES)
+  const rows = kept.map((line, index) => ({ type: 'add', text: line, oldLine: null, newLine: index + 1 }))
+  return {
+    hunks: [{
+      header: '@@ -0,0 +1,' + rows.length + ' @@',
+      section: '',
+      oldStart: 0,
+      oldLines: 0,
+      newStart: 1,
+      newLines: rows.length,
+      lines: rows,
+    }],
+    added: rows.length,
+    removed: 0,
+    truncated: lines.length > kept.length,
+  }
+}
+
+/** One file's working-tree diff against HEAD, untracked files included. */
+async function fileDiff(rootPath, targetPath) {
+  const top = (await runGit(rootPath, ['rev-parse', '--show-toplevel'])).trim()
+  let branch = null
+  try {
+    branch = (await runGit(top, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim() || null
+  } catch {
+    branch = null
+  }
+  const repoPath = relative(top, targetPath)
+  const rel = repoPath.split(sep).join('/')
+  if (rel === '' || rel.startsWith('..') || isAbsolute(repoPath)) {
+    return { isRepo: true, branch, outside: true, rel: null, status: { x: ' ', y: ' ' }, hunks: [], added: 0, removed: 0, empty: true }
+  }
+  let statusLine = ''
+  try {
+    const status = await runGit(top, ['status', '--porcelain=v1', '--untracked-files=all', '--', rel])
+    statusLine = String(status).split('\n')[0] ?? ''
+  } catch {
+    statusLine = ''
+  }
+  const x = statusLine.slice(0, 1) || ' '
+  const y = statusLine.slice(1, 2) || ' '
+  const status = { x, y }
+  const untracked = x === '?' && y === '?'
+  if (untracked) {
+    const stat = await fsp.stat(targetPath)
+    if (stat.size > MAX_UNTRACKED_BYTES) {
+      return { isRepo: true, branch, rel, status, untracked, tooLarge: true, hunks: [], added: 0, removed: 0, empty: false }
+    }
+    const buffer = await fsp.readFile(targetPath)
+    if (looksBinary(buffer)) {
+      return { isRepo: true, branch, rel, status, untracked, binary: true, hunks: [], added: 0, removed: 0, empty: false }
+    }
+    const parsed = wholeFileDiff(buffer.toString('utf8'))
+    return { isRepo: true, branch, rel, status, untracked, ...parsed, empty: parsed.hunks.length === 0 }
+  }
+  let output = ''
+  try {
+    output = await runGit(top, ['diff', 'HEAD', '--no-color', '--no-ext-diff', '--unified=3', '-M', '--', rel])
+  } catch {
+    try {
+      output = await runGit(top, ['diff', '--no-color', '--no-ext-diff', '--unified=3', '-M', '--', rel])
+    } catch {
+      output = ''
+    }
+  }
+  if (String(output).trim() === '') {
+    // A file staged as new only shows its content against the index side.
+    try {
+      output = await runGit(top, ['diff', '--no-color', '--cached', '--unified=3', 'HEAD', '--', rel])
+    } catch {
+      output = output
+    }
+  }
+  if (/^Binary files .* differ/im.test(String(output))) {
+    return { isRepo: true, branch, rel, status, untracked: false, binary: true, hunks: [], added: 0, removed: 0, empty: false }
+  }
+  const parsed = parseUnifiedDiff(output)
+  return { isRepo: true, branch, rel, status, untracked: false, ...parsed, empty: parsed.hunks.length === 0 }
+}
+
+/** Shared root validation for the routes that name a workspace. */
+async function readWorkspaceRoot(url) {
+  const value = url.searchParams.get('root') ?? ''
+  if (value.trim() === '') return { error: ['bad-request', 'root is required', 400] }
+  const rootPath = resolve(value)
+  let info
+  try {
+    info = await fsp.stat(rootPath)
+  } catch (cause) {
+    return { error: ['bad-root', cause instanceof Error ? cause.message : 'invalid root', 400] }
+  }
+  if (!info.isDirectory()) return { error: ['bad-root', 'root is not a directory', 400] }
+  return { rootPath }
+}
+
+/** Turn a git failure into a value the tab can render instead of throwing. */
+function gitFailure(cause) {
+  const stderr = cause && typeof cause.stderr === 'string' ? cause.stderr.trim() : ''
+  const message = stderr || (cause instanceof Error ? cause.message : String(cause))
+  const code = cause && cause.code === 'ENOENT'
+    ? 'git-not-found'
+    : /not a git repository/i.test(stderr) ? 'not-a-repo' : 'git-error'
+  return { isRepo: false, code, message }
+}
+
+export function apply(ctx) {
+  let requestRejection
+  ctx.inject(['connection'], (connectionCtx) => {
+    const connection = connectionCtx.connection
+    const judge = connection && connection.requestRejection
+    if (typeof judge === 'function') requestRejection = (req) => judge.call(connection, req)
+  })
+
+  const admitted = (req) => {
+    if (requestRejection !== undefined) return requestRejection(req) === undefined
+    // Fallback: a browser sends Origin; a same-origin request (or a non-browser
+    // client such as the Electron shell's forwarder) carries no hostile value.
+    const origin = req.headers.origin
+    if (typeof origin !== 'string' || origin === '') return true
+    try {
+      return new URL(origin).host === req.headers.host
+    } catch {
+      return false
+    }
+  }
+
+  ctx.inject(['webServer'], (serverCtx) => {
+    serverCtx.effect(() => serverCtx.webServer.register({
+      kind: 'prefix',
+      path: PREFIX,
+      handler: async (req, res) => {
+        if (!admitted(req)) {
+          failure(res, 403, 'forbidden', 'forbidden')
+          return
+        }
+        const method = new URL(req.url ?? '/', 'http://dsh.internal').pathname.slice(PREFIX.length + 1)
+        if (req.method === 'GET' && method === 'ping') {
+          writeJson(res, 200, { ok: true, value: { pong: true } })
+          return
+        }
+        if (method === 'git') {
+          if (req.method !== 'GET') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          const url = new URL(req.url ?? '/', 'http://dsh.internal')
+          const workspace = await readWorkspaceRoot(url)
+          if (workspace.error) {
+            const [code, message, status] = workspace.error
+            failure(res, status, code, message)
+            return
+          }
+          let value
+          try {
+            value = await gitSnapshot(workspace.rootPath)
+          } catch (cause) {
+            value = gitFailure(cause)
+          }
+          writeJson(res, 200, { ok: true, value })
+          return
+        }
+        if (method === 'diff') {
+          if (req.method !== 'GET') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          const url = new URL(req.url ?? '/', 'http://dsh.internal')
+          const workspace = await readWorkspaceRoot(url)
+          if (workspace.error) {
+            const [code, message, status] = workspace.error
+            failure(res, status, code, message)
+            return
+          }
+          const rootPath = workspace.rootPath
+          const path = url.searchParams.get('path') ?? ''
+          if (path === '') {
+            failure(res, 400, 'bad-request', 'path is required')
+            return
+          }
+          const target = resolve(rootPath, path)
+          if (!inside(rootPath, target) || target === rootPath) {
+            failure(res, 403, 'outside-workspace', 'refusing to read a diff outside the workspace')
+            return
+          }
+          let value
+          try {
+            value = await fileDiff(rootPath, target)
+          } catch (cause) {
+            value = { ...gitFailure(cause), rel: null, hunks: [], added: 0, removed: 0, empty: false }
+          }
+          writeJson(res, 200, { ok: true, value })
+          return
+        }
+        if (method !== 'write') {
+          failure(res, 404, 'not-found', 'unknown idea-shell API method')
+          return
+        }
+        if (req.method !== 'POST') {
+          failure(res, 405, 'method-error', 'method not allowed')
+          return
+        }
+        let payload
+        try {
+          payload = JSON.parse(await readBody(req))
+        } catch (cause) {
+          failure(res, 400, 'bad-request', cause instanceof Error ? cause.message : 'invalid body')
+          return
+        }
+        const root = typeof payload?.root === 'string' ? payload.root : ''
+        const path = typeof payload?.path === 'string' ? payload.path : ''
+        const content = typeof payload?.content === 'string' ? payload.content : null
+        if (root === '' || path === '' || content === null) {
+          failure(res, 400, 'bad-request', 'root, path and content are required')
+          return
+        }
+        const rootPath = resolve(root)
+        const target = resolve(rootPath, path)
+        if (!inside(rootPath, target) || target === rootPath) {
+          failure(res, 403, 'outside-workspace', 'refusing to write outside the workspace')
+          return
+        }
+        try {
+          await fsp.writeFile(target, content, 'utf8')
+        } catch (cause) {
+          failure(res, 500, 'write-failed', cause instanceof Error ? cause.message : String(cause))
+          return
+        }
+        writeJson(res, 200, { ok: true, value: { bytes: Buffer.byteLength(content) } })
+      },
+    }), 'idea-shell: workspace write route')
+  })
+}

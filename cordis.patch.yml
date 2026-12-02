@@ -1,0 +1,8 @@
+# This bundle replaces the stock three-column layout: the shell plugin owns
+# the `root` slot, so the built-in ui-layout must be disabled in the same
+# patch layer. Without this, both layouts claim `root` and DSH fails to boot.
+- id: ui-layout
+  disabled: true
+- insert:
+    - id: idea-shell
+      name: dsh-idea-shell
