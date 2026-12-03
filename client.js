@@ -154,6 +154,7 @@ window.__ModuleLoader__.load({
       tabDelete: '从标签栏移除（会话仍保留在工作区）',
       tabDone: '任务已完成，点击查看',
       tabRunning: '任务进行中',
+      runStatus: '深度求索中',
       fileTabsAria: '打开的文件',
       fileTabClose: '关闭文件',
       fileTabPreview: '预览：下一次单击打开的文件会替换它',
@@ -3152,19 +3153,64 @@ window.__ModuleLoader__.load({
   flex: 0 0 auto; width: ${NAV_RAIL}px; display: flex; justify-content: center;
   padding-top: 4px; border-right: 1px solid color-mix(in srgb, currentColor 12%, transparent);
 }
+/* Two compact rows. Row 1 is our session tab strip. Row 2 (directly under it)
+   carries the shipped header: session title, mode and the chat view tabs, all
+   on one line. The shipped header normally stacks the title row over a second
+   tabs row; collapsing those two into one row removes the empty band the user
+   marked. Structural selectors only: the shipped CSS-module names change
+   between builds. */
 #idea-shell-root .idea-dock-main {
-  flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  flex: 1 1 auto; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: 33px 38px minmax(0, 1fr); min-width: 0; min-height: 0;
 }
-#idea-shell-root .idea-dock-main > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
-/* The tab strip heads the conversation column: no left padding so the tabs
-   line up with the chat area instead of the dock edge. */
 #idea-shell-root .idea-dock-main > .idea-dock-bar {
-  flex: 0 0 auto; padding-left: 0; padding-right: 4px;
+  grid-column: 1 / -1; grid-row: 1; height: 33px; min-height: 33px;
+  padding: 0 6px 0 0; align-items: center; overflow: hidden;
 }
-#idea-shell-root .idea-dock-main > .idea-dock-conversation {
-  flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; min-width: 0;
+#idea-shell-root .idea-dock-bar .idea-session-tabs { height: 33px; min-height: 33px; align-items: center; }
+#idea-shell-root .idea-dock-main > .idea-dock-conversation { display: contents; }
+#idea-shell-root .idea-dock-conversation > div,
+#idea-shell-root .idea-dock-conversation > div > div,
+#idea-shell-root .idea-dock-conversation > div > div > div { display: contents; }
+#idea-shell-root .idea-dock-conversation header {
+  grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 14px;
+  height: 38px; min-height: 38px; padding: 0 8px; border: 0;
+  background: transparent; min-width: 0; overflow: hidden;
 }
-#idea-shell-root .idea-dock-conversation > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+#idea-shell-root .idea-dock-conversation header > div:first-child { flex: 0 0 auto; }
+/* The shipped header slot is a display:contents wrapper, so its two children
+   (title row, view-tab row) become the real flex items. Match those children,
+   not the wrapper: matching the wrapper makes the title row collapse to zero
+   width and lets the tabs draw over it. */
+#idea-shell-root .idea-dock-conversation header > div[data-slot="conversation.session.header"] > div:not(:has([role="tablist"])) {
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; height: 30px;
+}
+#idea-shell-root .idea-dock-conversation header > div[data-slot="conversation.session.header"] > div:has([role="tablist"]) {
+  flex: 0 0 auto; width: max-content; max-width: 60%; margin: 0; padding: 0;
+  height: auto; align-self: center; flex-wrap: nowrap; overflow: hidden;
+}
+#idea-shell-root .idea-dock-conversation header [role="tablist"] {
+  gap: 18px; flex-wrap: nowrap; min-height: 25px;
+}
+#idea-shell-root .idea-dock-conversation > div > div > div > div:last-child {
+  grid-column: 1 / -1; grid-row: 3; min-height: 0; min-width: 0;
+  overflow: auto; height: auto;
+}
+/* The shipped running row sits in the transcript, above the composer, and
+   used to reserve the band marked "1". Its state is mirrored beside the title
+   instead, so hide the in-flow copy without losing the status service. */
+#idea-shell-root [data-chat-running] { display: none !important; }
+#idea-shell-root .idea-run-status {
+  grid-column: 2; grid-row: 2; align-self: center; justify-self: end;
+  display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px;
+  margin-right: 4px; border-radius: 999px; white-space: nowrap;
+  font-size: 12px; line-height: 1; color: color-mix(in srgb, currentColor 64%, transparent);
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+#idea-shell-root .idea-run-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+  background: #b0742a; animation: idea-tab-pulse 1.1s ease-in-out infinite;
+}
 #idea-shell-root .idea-dock-bar { cursor: default; }
 #idea-shell-root .idea-bottom-seat { flex: 0 0 auto; display: flex; flex-direction: column; }
 /* Draggable dividers: a 6px hit strip with a grip pill. The neighbouring
@@ -3664,8 +3710,8 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           eyeOverlay.remove()
         }, 'idea-shell: eye-care overlay')
 
-        // Keep the pill in the shipped composer dock, the same seat the old
-        // bundle used, so the control stays under the input box.
+        // Keep the pill in the shipped composer dock. The usage strip below the
+        // input is part of the bottom bar the user wants left unchanged.
         ctx.effect(() => ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'idea-eye-care',
@@ -3871,6 +3917,26 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const panelId = info?.activePanelId ?? null
           const sessionId = sessionsHook((state) => pickActive(state)?.id ?? null)
           const cwd = sessionsHook((state) => pickActive(state)?.cwd ?? null)
+          const running = sessionsHook((state) => pickActive(state)?.running === true)
+          const runStart = useRef(0)
+          const [runTick, setRunTick] = useState(0)
+          useEffect(() => {
+            runStart.current = 0
+            setRunTick(0)
+          }, [sessionId])
+          useEffect(() => {
+            if (!running) {
+              runStart.current = 0
+              setRunTick(0)
+              return undefined
+            }
+            if (!runStart.current) runStart.current = Date.now()
+            const timer = window.setInterval(() => setRunTick((value) => value + 1), 1000)
+            return () => window.clearInterval(timer)
+          }, [running])
+          const runSeconds = running && runStart.current
+            ? Math.max(0, Math.floor((Date.now() - runStart.current) / 1000))
+            : 0
 
           const initial = useMemo(() => readLayout(), [])
           const [left, setLeft] = useState(() => clamp(initial?.left ?? LEFT_DEFAULT, LEFT_MIN, LEFT_MAX))
@@ -4248,6 +4314,14 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                   }, navHidden ? '☰' : '‹'),
                 ),
                 h('div', { className: 'idea-dock-conversation' }, conversation),
+                running
+                  ? h('div', {
+                    className: 'idea-run-status',
+                    title: COPY.tabRunning,
+                  },
+                  h('span', { className: 'idea-run-dot', 'aria-hidden': 'true' }),
+                  h('span', null, COPY.runStatus + (runSeconds > 0 ? ' · ' + runSeconds + ' 秒' : '')))
+                  : null,
               ),
             ),
           )
