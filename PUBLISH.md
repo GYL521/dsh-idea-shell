@@ -19,7 +19,7 @@ Push this folder:
 cd publish\dsh-idea-shell
 git remote add origin https://github.com/GYL521/dsh-idea-shell.git
 git push -u origin main
-git push origin v0.1.0
+git push origin v0.1.1
 ```
 
 The catalog requires the repository to be at least **1 day old**, so submit the
@@ -41,17 +41,17 @@ Verify the artifact before submitting the listing:
 npm view dsh-idea-shell dist-tags.latest dist.tarball
 ```
 
-`dist-tags.latest` must be `0.1.0` and the tarball URL must download. A brand-new
+`dist-tags.latest` must be `0.1.1` and the tarball URL must download. A brand-new
 package name can briefly serve a `0.0.0-stage` placeholder; re-publish the same
 version or wait for the registry to settle.
 
 ## 3. Optional: GitHub release tarball
 
-If you prefer GitHub-only installs, create release `v0.1.0` and attach
-`dsh-idea-shell-0.1.0.tgz`. The listing can then use:
+If you prefer GitHub-only installs, create release `v0.1.1` and attach
+`dsh-idea-shell-0.1.1.tgz`. The listing can then use:
 
 ```yaml
-tarball: https://github.com/GYL521/dsh-idea-shell/releases/download/v0.1.0/dsh-idea-shell-0.1.0.tgz
+tarball: https://github.com/GYL521/dsh-idea-shell/releases/download/v0.1.1/dsh-idea-shell-0.1.1.tgz
 ```
 
 Keep the asset name version-free if you use `releases/latest/download/...`.

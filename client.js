@@ -48,7 +48,6 @@ window.__ModuleLoader__.load({
     const MD_MODE_KEY = 'dsh.idea-shell.mdMode.v1'
     const CODE_MODE_KEY = 'dsh.idea-shell.codeMode.v1'
     const EXPLORER_VIEW_KEY = 'dsh.idea-shell.explorerView.v1'
-    const TAB_ORDER_KEY = 'dsh.idea-shell.tabs.v1'
     const TAB_CLOSED_KEY = 'dsh.idea-shell.tabsClosed.v1'
     // Kept from the old separate eye-care bundle so an existing on/off choice
     // survives the merge.
@@ -923,27 +922,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** The tab strip keeps its own order so a finished neighbour never
-     *  re-sorts the row; new sessions append at the end. */
-    function readTabOrder() {
-      try {
-        const raw = window.localStorage.getItem(TAB_ORDER_KEY)
-        const parsed = raw ? JSON.parse(raw) : null
-        if (!Array.isArray(parsed)) return []
-        return parsed.filter((id) => typeof id === 'string' && id !== '')
-      } catch {
-        return []
-      }
-    }
-
-    function saveTabOrder(ids) {
-      try {
-        window.localStorage.setItem(TAB_ORDER_KEY, JSON.stringify(ids.slice(0, 40)))
-      } catch {
-        /* ignore quota / privacy errors */
-      }
-    }
-
     /** Sessions the user closed from the tab strip. Closing is a strip-local
      *  affordance: the Session itself stays in the workspace and reopens here
      *  as soon as it becomes the active conversation again. */
@@ -1548,13 +1526,15 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /**
+/**
      * Session tab strip above the conversation. The dock owns the selection:
      * clicking a tab calls uiWorkspace.openSession, the same navigation the
-     * shipped Workspace browser uses. Tabs keep a fixed order (persisted, new
-     * sessions appended, drag to rearrange), can be hidden from the strip
-     * without touching the Session, and report activity: a pulsing dot while
-     * the session runs, a green mark once its task finished unopened.
+     * shipped Workspace browser uses. Order is automatic: the open conversation
+     * stays leftmost and the rest follow by latest activity, so a session that
+     * just received a message (or finished a run) floats forward. Tabs can be
+     * hidden from the strip without touching the Session, and report activity:
+     * a pulsing dot while the session runs, a green mark once its task finished
+     * unopened.
      */
     function SessionTabs(props) {
       const { useSessions, activeId, onSwitch, onRemoved, statusStore } = props
@@ -1568,15 +1548,28 @@ window.__ModuleLoader__.load({
           const summary = state.byId[id]
           if (!summary || summary.origin === 'subagent') continue
           if (closed.includes(id)) continue
-          rows.push({ id, title: String(summary.displayTitle || summary.title || id).trim() || id })
+          rows.push({
+            id,
+            title: String(summary.displayTitle || summary.title || id).trim() || id,
+            updatedAt: Number(summary.updatedAt) || 0,
+          })
         }
         return rows
       }, [state, closed])
-      const signature = items.map((item) => item.id).join('|')
-      const [order, setOrder] = React.useState(readTabOrder)
-      const dragRef = React.useRef(null)
-      const [dragId, setDragId] = React.useState(null)
-      const [overId, setOverId] = React.useState(null)
+
+      // The currently open conversation is pinned left; everything else is
+      // ordered by its latest activity, with the title as a stable tie-break.
+      const rows = React.useMemo(() => {
+        const next = items.slice()
+        next.sort((a, b) => {
+          const aActive = a.id === activeId
+          const bActive = b.id === activeId
+          if (aActive !== bActive) return aActive ? -1 : 1
+          if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+          return a.title.localeCompare(b.title)
+        })
+        return next
+      }, [items, activeId])
 
       // Navigating to a hidden Session from the workspace gives it its tab back.
       React.useEffect(() => {
@@ -1589,48 +1582,10 @@ window.__ModuleLoader__.load({
         })
       }, [activeId])
 
-      React.useEffect(() => {
-        const ids = signature === '' ? [] : signature.split('|')
-        setOrder((previous) => {
-          const next = previous.filter((id) => ids.includes(id))
-          for (const id of ids) if (!next.includes(id)) next.push(id)
-          if (next.length === previous.length && next.every((id, index) => id === previous[index])) return previous
-          saveTabOrder(next)
-          return next
-        })
-      }, [signature])
-
-      const reorder = React.useCallback((fromId, toId) => {
-        if (!fromId || !toId || fromId === toId) return
-        setOrder((previous) => {
-          const from = previous.indexOf(fromId)
-          const to = previous.indexOf(toId)
-          if (from < 0 || to < 0) return previous
-          const next = previous.slice()
-          next.splice(to, 0, next.splice(from, 1)[0])
-          saveTabOrder(next)
-          return next
-        })
-      }, [])
-
-      const moveToEnd = React.useCallback((id) => {
-        setOrder((previous) => {
-          const from = previous.indexOf(id)
-          if (from < 0 || from === previous.length - 1) return previous
-          const next = previous.slice()
-          next.push(next.splice(from, 1)[0])
-          saveTabOrder(next)
-          return next
-        })
-      }, [])
-
       const hide = React.useCallback((id, neighbourId) => {
         // Keep the visible conversation addressable: the open tab stays unless
         // another tab can take over.
         if (id === activeId && !neighbourId) return
-        dragRef.current = null
-        setDragId(null)
-        setOverId(null)
         setClosed((previous) => {
           if (previous.includes(id)) return previous
           const next = [...previous, id]
@@ -1640,28 +1595,11 @@ window.__ModuleLoader__.load({
         if (typeof onRemoved === 'function') onRemoved(id, neighbourId)
       }, [onRemoved, activeId])
 
-      if (!items || items.length === 0) return null
-      const known = new Set(items.map((item) => item.id))
-      const ordered = order.filter((id) => known.has(id))
-      for (const item of items) if (!ordered.includes(item.id)) ordered.push(item.id)
-      const rows = ordered.map((id) => items.find((item) => item.id === id)).filter(Boolean)
+      if (rows.length === 0) return null
       return h('div', {
         className: 'idea-session-tabs',
         role: 'tablist',
         'aria-label': COPY.tabsAria,
-        onDragLeave: (event) => {
-          if (event.currentTarget.contains(event.relatedTarget)) return
-          setOverId(null)
-        },
-        // Dropping past the last tab parks it at the end of the strip.
-        onDrop: (event) => {
-          if (event.target !== event.currentTarget) return
-          const from = dragRef.current
-          dragRef.current = null
-          setDragId(null)
-          setOverId(null)
-          if (from !== null) moveToEnd(from)
-        },
       },
         rows.map((item, index) => {
           const status = statuses instanceof Map ? statuses.get(item.id) : undefined
@@ -1672,43 +1610,8 @@ window.__ModuleLoader__.load({
           return h('div', {
             key: item.id,
             className: 'idea-session-tabwrap',
-            draggable: true,
             'data-active': active ? '' : undefined,
             'data-done': done ? '' : undefined,
-            'data-dragging': dragId === item.id ? '' : undefined,
-            'data-over': overId === item.id && dragId !== item.id ? '' : undefined,
-            onDragStart: (event) => {
-              dragRef.current = item.id
-              setDragId(item.id)
-              try {
-                event.dataTransfer.effectAllowed = 'move'
-                event.dataTransfer.setData('text/plain', item.id)
-              } catch { /* older Chromium */ }
-            },
-            // Reorder on drop only: live reordering under the pointer makes the
-            // row oscillate when dragenter refires for nested children.
-            onDragEnter: () => {
-              const from = dragRef.current
-              if (from === null || from === item.id) return
-              setOverId(item.id)
-            },
-            onDragOver: (event) => {
-              event.preventDefault()
-              try { event.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
-            },
-            onDrop: (event) => {
-              event.preventDefault()
-              const from = dragRef.current
-              dragRef.current = null
-              setDragId(null)
-              setOverId(null)
-              if (from !== null) reorder(from, item.id)
-            },
-            onDragEnd: () => {
-              dragRef.current = null
-              setDragId(null)
-              setOverId(null)
-            },
           },
             h('button', {
               type: 'button',
@@ -1727,7 +1630,6 @@ window.__ModuleLoader__.load({
               className: 'idea-tab-close',
               title: COPY.tabDelete,
               'aria-label': COPY.tabDelete + ': ' + item.title,
-              draggable: false,
               onMouseDown: (event) => event.stopPropagation(),
               onClick: (event) => {
                 event.stopPropagation()
@@ -1738,6 +1640,7 @@ window.__ModuleLoader__.load({
         }),
       )
     }
+
     /** Two-letter porcelain state, condensed for the version-control list. */
     function gitBadge(entry) {
       if (entry.x === '?' && entry.y === '?') return '?'
