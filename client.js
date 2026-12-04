@@ -1118,6 +1118,7 @@ window.__ModuleLoader__.load({
       minus: 'M5 12h14',
       plus: 'M12 5v14M5 12h14',
       terminal: 'M4 5h16v14H4zM8 9l3 3-3 3M13 15h4',
+      search: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L21 21',
     }
 
     function Icon({ name, size = 14 }) {
@@ -1966,9 +1967,89 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // All occurrences, capped so a one-character query cannot freeze the editor.
+    const FIND_LIMIT = 5000
+    function findMatches(text, query, caseSensitive) {
+      if (!query) return []
+      const haystack = caseSensitive ? text : text.toLowerCase()
+      const needle = caseSensitive ? query : query.toLowerCase()
+      const hits = []
+      let from = 0
+      while (hits.length < FIND_LIMIT) {
+        const at = haystack.indexOf(needle, from)
+        if (at === -1) break
+        hits.push(at)
+        from = at + Math.max(1, needle.length)
+      }
+      return hits
+    }
+
+    function FindBar(props) {
+      const {
+        query, onQueryChange, caseSensitive, onToggleCase, count, onPrev, onNext, onClose, focusNonce,
+      } = props
+      const inputRef = useRef(null)
+      useEffect(() => {
+        const element = inputRef.current
+        if (!element) return
+        element.focus()
+        element.select()
+      }, [focusNonce])
+      return h('div', { className: 'idea-findbar', role: 'search' },
+        h(Icon, { name: 'search', size: 13 }),
+        h('input', {
+          ref: inputRef,
+          className: 'idea-findinput',
+          value: query,
+          placeholder: '在当前文件中查找',
+          spellCheck: false,
+          'aria-label': '在当前文件中查找',
+          onChange: (event) => onQueryChange(event.currentTarget.value),
+          onKeyDown: (event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              onClose()
+            } else if (event.key === 'Enter') {
+              event.preventDefault()
+              if (event.shiftKey) onPrev()
+              else onNext()
+            }
+          },
+        }),
+        h('span', { className: 'idea-findcount' }, count),
+        h('button', {
+          type: 'button',
+          className: 'idea-btn idea-iconbtn',
+          title: '上一个 (Shift+Enter)',
+          onClick: onPrev,
+          disabled: !query,
+        }, '↑'),
+        h('button', {
+          type: 'button',
+          className: 'idea-btn idea-iconbtn',
+          title: '下一个 (Enter)',
+          onClick: onNext,
+          disabled: !query,
+        }, '↓'),
+        h('button', {
+          type: 'button',
+          className: 'idea-btn idea-findcase',
+          title: caseSensitive ? '区分大小写（已开启）' : '区分大小写',
+          'data-active': caseSensitive ? '' : undefined,
+          onClick: onToggleCase,
+        }, 'Aa'),
+        h('button', {
+          type: 'button',
+          className: 'idea-btn idea-iconbtn',
+          title: '关闭 (Esc)',
+          onClick: onClose,
+        }, h(Icon, { name: 'close', size: 12 })),
+      )
+    }
+
     function Editor(props) {
       const {
-        value, onChange, language, wrap, onSave, onCaret, placeholder, goto,
+        value, onChange, language, wrap, onSave, onCaret, placeholder, goto, find,
       } = props
       const textareaRef = useRef(null)
       const gutterRef = useRef(null)
@@ -2012,6 +2093,35 @@ window.__ModuleLoader__.load({
         if (gutterRef.current) gutterRef.current.style.transform = 'translateY(' + (-top) + 'px)'
         if (onCaret) onCaret({ line: target, column: 1 })
       }, [goto])
+
+      // Ctrl+F results are applied here: the parent picks the match index and
+      // bumps `nonce`. Without focus a query keystroke must not steal focus
+      // from the find input, so only an explicit next/previous scrolls.
+      useEffect(() => {
+        const element = textareaRef.current
+        if (!element || !find || !Number.isFinite(find.start) || find.start < 0) return
+        const start = Math.min(find.start, element.value.length)
+        const end = Math.min(start + (find.length || 0), element.value.length)
+        // Never take focus from the find input: Enter/Shift+Enter must keep
+        // working. setSelectionRange and scrollTop do not need focus.
+        element.setSelectionRange(start, end)
+        if (!find.focus) return
+        const style = window.getComputedStyle(element)
+        const parsed = parseFloat(style.lineHeight)
+        const fontSize = parseFloat(style.fontSize)
+        const lineHeight = Number.isFinite(parsed) && parsed > 0
+          ? parsed
+          : (Number.isFinite(fontSize) ? fontSize * 1.6 : 22)
+        const before = element.value.slice(0, start)
+        const line = before.split('\n').length
+        const top = Math.max(0, (line - 1) * lineHeight - element.clientHeight / 2 + lineHeight / 2)
+        element.scrollTop = top
+        if (gutterRef.current) gutterRef.current.style.transform = 'translateY(' + (-top) + 'px)'
+        if (onCaret) {
+          const column = start - before.lastIndexOf('\n')
+          onCaret({ line, column })
+        }
+      }, [find && find.nonce])
 
       const reportCaret = useCallback((element) => {
         if (!onCaret || !element) return
@@ -2233,6 +2343,14 @@ window.__ModuleLoader__.load({
       const [mode, setModeState] = useState(() => (kind.markdown ? mdMode : codeMode))
       const [jump, setJump] = useState(null)
       const [revision, setRevision] = useState(0)
+      const [findOpen, setFindOpen] = useState(false)
+      const [findQuery, setFindQuery] = useState('')
+      const [findCase, setFindCase] = useState(false)
+      const [findIndex, setFindIndex] = useState(0)
+      const [findFocus, setFindFocus] = useState(false)
+      const [findNonce, setFindNonce] = useState(0)
+      const [findOpenNonce, setFindOpenNonce] = useState(0)
+      const splitRef = useRef(null)
 
       useEffect(() => {
         if (!ready) return
@@ -2297,6 +2415,132 @@ window.__ModuleLoader__.load({
       const charCount = draft.length
       const name = path.split('/').pop()
       const dir = path.split('/').slice(0, -1).join('/')
+
+      const matches = useMemo(
+        () => findMatches(draft, findQuery, findCase),
+        [draft, findQuery, findCase],
+      )
+      const activeMatch = matches.length ? Math.min(findIndex, matches.length - 1) : -1
+
+      const closeFind = useCallback(() => {
+        setFindOpen(false)
+        setFindFocus(false)
+      }, [])
+
+      const changeFindQuery = useCallback((next) => {
+        setFindQuery(next)
+        setFindIndex(0)
+        setFindFocus(false)
+        setFindNonce((value) => value + 1)
+      }, [])
+
+      const toggleFindCase = useCallback(() => {
+        setFindCase((value) => !value)
+        setFindIndex(0)
+        setFindFocus(false)
+        setFindNonce((value) => value + 1)
+      }, [])
+
+      const goFind = useCallback((delta) => {
+        if (!matches.length) return
+        const current = activeMatch < 0 ? 0 : activeMatch
+        const next = (current + delta + matches.length) % matches.length
+        setFindIndex(next)
+        setFindFocus(true)
+        setFindNonce((value) => value + 1)
+        // Search results are source offsets. Preview/read/diff have no
+        // textarea to select in, so reveal the result by switching to edit.
+        if (mode === 'preview' || mode === 'read' || mode === 'diff') setModeState('edit')
+      }, [matches.length, activeMatch, mode])
+
+      useEffect(() => {
+        if (findIndex >= matches.length && matches.length > 0) setFindIndex(matches.length - 1)
+        else if (!matches.length && findIndex !== 0) setFindIndex(0)
+      }, [matches.length, findIndex])
+
+      // Split view: the textarea and the rendered preview scroll together.
+      // Proportional mapping is the only stable option without source-line
+      // anchors on every rendered block; it keeps top/bottom aligned and the
+      // short ignore window stops the programmatic scroll from echoing back.
+      useEffect(() => {
+        if (!ready || mode !== 'split') return undefined
+        const root = splitRef.current
+        if (!root) return undefined
+        const editor = root.querySelector('textarea.idea-textarea')
+        const preview = root.querySelector('.idea-pane:last-child .idea-scroll')
+        if (!editor || !preview) return undefined
+        let source = null
+        let ignoreUntil = 0
+        const ratio = (element) => {
+          const max = element.scrollHeight - element.clientHeight
+          return max > 0 ? element.scrollTop / max : 0
+        }
+        const apply = (target, value) => {
+          const max = target.scrollHeight - target.clientHeight
+          if (max <= 0) return
+          const next = value * max
+          if (Math.abs(target.scrollTop - next) > 1) target.scrollTop = next
+        }
+        const onEditor = () => {
+          const now = performance.now()
+          if (source === 'preview' && now < ignoreUntil) return
+          source = 'editor'
+          ignoreUntil = now + 90
+          apply(preview, ratio(editor))
+        }
+        const onPreview = () => {
+          const now = performance.now()
+          if (source === 'editor' && now < ignoreUntil) return
+          source = 'preview'
+          ignoreUntil = now + 90
+          apply(editor, ratio(preview))
+        }
+        editor.addEventListener('scroll', onEditor, { passive: true })
+        preview.addEventListener('scroll', onPreview, { passive: true })
+        return () => {
+          editor.removeEventListener('scroll', onEditor)
+          preview.removeEventListener('scroll', onPreview)
+        }
+      }, [ready, mode])
+
+      // Ctrl+F belongs to the open file. Capture phase keeps DSH's global
+      // shortcut from opening a session search instead.
+      useEffect(() => {
+        if (!ready) return undefined
+        const handler = (event) => {
+          if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f') return
+          event.preventDefault()
+          event.stopPropagation()
+          setFindOpen(true)
+          setFindOpenNonce((value) => value + 1)
+        }
+        window.addEventListener('keydown', handler, true)
+        return () => window.removeEventListener('keydown', handler, true)
+      }, [ready])
+
+      useEffect(() => {
+        if (!findOpen) return undefined
+        const handler = (event) => {
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          event.stopPropagation()
+          closeFind()
+        }
+        window.addEventListener('keydown', handler, true)
+        return () => window.removeEventListener('keydown', handler, true)
+      }, [findOpen, closeFind])
+
+      const findTarget = findOpen && activeMatch >= 0
+        ? {
+          start: matches[activeMatch],
+          length: findQuery.length,
+          focus: findFocus,
+          nonce: findNonce,
+        }
+        : null
+      const findCount = !findQuery
+        ? ''
+        : (matches.length ? (activeMatch + 1) + ' / ' + matches.length : '无结果')
 
       const diffTab = { value: 'diff', label: COPY.modeDiff, title: COPY.gitViewDiff }
       const modeOptions = kind.markdown
@@ -2382,12 +2626,13 @@ window.__ModuleLoader__.load({
             onCaret: setCaret,
             placeholder: '# 开始书写 Markdown',
             goto: jump,
+            find: findTarget,
           })
           if (!isSplit) {
             body = h('div', { className: 'idea-preview-body' }, editor)
           } else {
             body = h('div', { className: 'idea-preview-body' },
-              h('div', { className: 'idea-split' },
+              h('div', { className: 'idea-split', ref: splitRef },
                 h('div', { className: 'idea-pane' },
                   h('div', { className: 'idea-pane-bar' }, COPY.edit),
                   editor),
@@ -2424,6 +2669,7 @@ window.__ModuleLoader__.load({
             onCaret: setCaret,
             placeholder: COPY.emptyFile,
             goto: jump,
+            find: findTarget,
           }),
         )
       } else {
@@ -2468,6 +2714,17 @@ window.__ModuleLoader__.load({
           iconButton('refresh', COPY.refresh, reload),
           iconButton('close', COPY.close, close),
         ),
+        findOpen && ready ? h(FindBar, {
+          query: findQuery,
+          onQueryChange: changeFindQuery,
+          caseSensitive: findCase,
+          onToggleCase: toggleFindCase,
+          count: findCount,
+          onPrev: () => goFind(-1),
+          onNext: () => goFind(1),
+          onClose: closeFind,
+          focusNonce: findOpenNonce,
+        }) : null,
         body,
         statusbar,
       )
@@ -2700,6 +2957,30 @@ window.__ModuleLoader__.load({
   min-width: 0; flex: 0 1 auto;
 }
 #idea-shell-root .idea-spacer { flex: 1 1 auto; }
+#idea-shell-root .idea-findbar {
+  display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
+  height: 32px; padding: 0 6px 0 9px; font-size: 12px;
+  background: color-mix(in srgb, currentColor 3%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+#idea-shell-root .idea-findinput {
+  flex: 1 1 auto; min-width: 60px; max-width: 360px; height: 24px;
+  padding: 0 7px; border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 5px; background: transparent; color: inherit; font: inherit;
+  font-size: 12px; outline: none;
+}
+#idea-shell-root .idea-findinput:focus {
+  border-color: color-mix(in srgb, #b0742a 70%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, #b0742a 14%, transparent);
+}
+#idea-shell-root .idea-findcount {
+  flex: 0 0 auto; min-width: 58px; text-align: center; font-size: 11px;
+  opacity: .62; font-variant-numeric: tabular-nums;
+}
+#idea-shell-root .idea-findcase[data-active] {
+  opacity: 1; background: color-mix(in srgb, #b0742a 20%, transparent);
+  color: color-mix(in srgb, #b0742a 80%, currentColor);
+}
 #idea-shell-root .idea-dirty {
   flex: 0 0 auto; color: #e0a44a; font-size: 8px; line-height: 1; padding: 0 1px;
 }
