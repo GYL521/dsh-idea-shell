@@ -20,28 +20,47 @@
 
 - 需要 **DSH >= 0.2.2-rc.5**（在 DSH Desktop 0.2.2-rc.5 上开发与测试）。
 - 本插件占用 `root` 槽位，**会替换默认布局**，因此安装包自带的补丁会禁用内置的 `ui-layout`。不要同时启用其它占用 `root`/整壳替换的布局插件。
-- 与 `dsh-better-sidebar` 这类会改写侧边栏/布局的插件已在本项目 profile 中同时启用验证；安装本插件时会默认一并安装并启用 `dsh-better-sidebar`、`billion-context`、`dshmarket`。如只想保留本插件，可在 设置 → 插件 中单独关闭它们。
+- 与 `dsh-better-sidebar` 这类会改写侧边栏/布局的插件已在本项目 profile 中同时启用验证。三个配套包作为本包的依赖安装，并由本包的补丁启用；要让它们在插件页各自成为一个可开关的条目，请按下面「四件套都出现在插件页」的命令安装。
 - 文本文件上限约 200 万字符 / 60 页；图片、PDF、Office 文件仍交给 DSH 自带的右侧预览。
 
-## 安装
+## 安装（四件套都出现在插件页）
 
-安装本插件时，npm 会一并安装并启用以下三个配套插件，无需再单独安装：
+> **只填一个 GitHub 地址不够。** DSH 的插件页只列出 profile 的**直接 bundle**；本包的三个配套插件是它的 npm 依赖，单 URL 安装会把它们装进 `node_modules` 并在 patch 中挂载，但不会出现在「已安装插件」列表里。要让四个都作为独立插件出现，必须把四个包名作为同一条 `add` 的参数。
 
-- `dsh-better-sidebar`：右侧边栏（文件树、编辑器、变更、任务、侧聊）
-- `billion-context`：长会话上下文压缩
-- `dshmarket`：插件市场
+在已有 web 应用的 profile（Desktop 默认就是这样）中执行一条命令：
+
+```sh
+dsh plugin --profile <你的 profile> add \
+  https://github.com/GYL521/dsh-idea-shell \
+  billion-context@0.1.218 \
+  dsh-better-sidebar@0.33.0 \
+  dshmarket@1.85.1
+```
+
+四个包会作为 profile 的直接依赖写入 `dsh.profile.bundles`，插件页显示为：
+
+- `dsh-idea-shell`
+- `Better Sidebar`
+- `billion-context`
+- `插件市场`
+
+> 全新 CLI profile 还需要 `@deepseek-ai/dsh-web-app` 才有 Web UI；DSH Desktop 的 profile 已自带，无需额外安装。
+
+已在 DSH 0.2.2-rc.5 上验证：四个条目同时出现，且无 `entries did not activate` / preset pending 警告。
+
+如果只执行单 URL：
+
+```sh
+dsh plugin --profile <你的 profile> add https://github.com/GYL521/dsh-idea-shell
+```
+
+三个配套包仍会被安装并在本插件的 patch 中启用，功能可用，但插件页只会显示 `dsh-idea-shell` 一个条目。
 
 ### DSH Desktop
 
 1. 打开 **插件 → 添加插件**。
-2. 填入包名 `dsh-idea-shell` 并安装。
+2. 填入上面的四包命令（桌面版等价于在 profile 中执行同一条 `dsh plugin add`）。
 3. 按提示重启/刷新 DeepSeek Harness。
-
-### dsh web / 非桌面 profile
-
-```sh
-dsh plugin --profile <你的 profile> add dsh-idea-shell
-```
 
 桌面端 profile 由 Electron 应用独占管理，请用应用内的插件页安装，不要直接改 `profiles/desktop`。
 
