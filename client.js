@@ -4000,31 +4000,48 @@ window.__ModuleLoader__.load({
   padding: 0 6px 0 0; align-items: center; overflow: hidden;
 }
 #idea-shell-root .idea-dock-bar .idea-session-tabs { height: 33px; min-height: 33px; align-items: center; }
-#idea-shell-root .idea-dock-main > .idea-dock-conversation { display: contents; }
-#idea-shell-root .idea-dock-conversation > div,
-#idea-shell-root .idea-dock-conversation > div > div,
-#idea-shell-root .idea-dock-conversation > div > div > div { display: contents; }
-#idea-shell-root .idea-dock-conversation header {
+#idea-shell-root .idea-dock-main > .idea-dock-conversation {
+  grid-column: 1 / -1; grid-row: 3;
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+}
+/* Settings/plugin pages are rendered through the same conversation slot. They
+   have no conversation header, so keep them as a normal full-size page instead
+   of feeding their <section> into the chat header/body grid. */
+#idea-shell-root .idea-dock-conversation:not(:has([data-slot="conversation.session.header"])) > div,
+#idea-shell-root .idea-dock-conversation:not(:has([data-slot="conversation.session.header"])) > div > div {
+  display: contents;
+}
+#idea-shell-root .idea-dock-conversation:not(:has([data-slot="conversation.session.header"])) > section,
+#idea-shell-root .idea-dock-conversation:not(:has([data-slot="conversation.session.header"])) > div > div > section {
+  flex: 1 1 auto; min-height: 0; min-width: 0; width: 100%;
+}
+/* Chat keeps the two-row dock layout: the slots are flattened so the shipped
+   header and transcript body become items of .idea-dock-main. */
+#idea-shell-root .idea-dock-main > .idea-dock-conversation:has([data-slot="conversation.session.header"]) { display: contents; }
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) > div,
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) > div > div,
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) > div > div > div { display: contents; }
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) header {
   grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 14px;
   height: 38px; min-height: 38px; padding: 0 8px; border: 0;
   background: transparent; min-width: 0; overflow: hidden;
 }
-#idea-shell-root .idea-dock-conversation header > div:first-child { flex: 0 0 auto; }
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) header > div:first-child { flex: 0 0 auto; }
 /* The shipped header slot is a display:contents wrapper, so its two children
    (title row, view-tab row) become the real flex items. Match those children,
    not the wrapper: matching the wrapper makes the title row collapse to zero
    width and lets the tabs draw over it. */
-#idea-shell-root .idea-dock-conversation header > div[data-slot="conversation.session.header"] > div:not(:has([role="tablist"])) {
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) header > div[data-slot="conversation.session.header"] > div:not(:has([role="tablist"])) {
   flex: 1 1 auto; min-width: 0; display: flex; align-items: center; height: 30px;
 }
-#idea-shell-root .idea-dock-conversation header > div[data-slot="conversation.session.header"] > div:has([role="tablist"]) {
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) header > div[data-slot="conversation.session.header"] > div:has([role="tablist"]) {
   flex: 0 0 auto; width: max-content; max-width: 60%; margin: 0; padding: 0;
   height: auto; align-self: center; flex-wrap: nowrap; overflow: hidden;
 }
-#idea-shell-root .idea-dock-conversation header [role="tablist"] {
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) header [role="tablist"] {
   gap: 18px; flex-wrap: nowrap; min-height: 25px;
 }
-#idea-shell-root .idea-dock-conversation > div > div > div > div:last-child {
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) > div > div > div > div:last-child {
   grid-column: 1 / -1; grid-row: 3; min-height: 0; min-width: 0;
   overflow: auto; height: auto;
 }
