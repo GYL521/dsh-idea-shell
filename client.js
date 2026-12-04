@@ -119,6 +119,27 @@ window.__ModuleLoader__.load({
       linesUnit: '行',
       splitHint: '编辑 / 预览',
       git: '版本控制',
+      gitHistory: 'Git 历史',
+      gitHistoryHint: '最近提交记录',
+      gitHistoryEmpty: '这个仓库还没有提交记录',
+      gitHistoryError: '无法读取提交历史',
+      gitHistoryCount: '条提交',
+      gitHistoryAuthor: '作者',
+      gitHistoryTime: '提交时间',
+      gitHistoryCopy: '复制完整提交号',
+      gitHistoryFilter: '筛选提交说明、作者或提交号',
+      gitHistoryNoMatch: '没有匹配的提交',
+      gitHistoryLoadMore: '加载更多',
+      gitHistoryLoading: '正在读取提交详情…',
+      gitHistoryDetailError: '无法读取提交详情',
+      gitHistoryFiles: '变更文件',
+      gitHistoryNoFiles: '这次提交没有变更文件',
+      gitHistoryCommitted: '提交于',
+      gitHistoryDiff: '提交差异',
+      gitHistoryDiffHint: '只读：与父提交比较',
+      gitHistoryRootCommit: '根提交：显示完整文件内容',
+      gitHistoryCopyHash: '复制提交号',
+      gitHistoryCopied: '提交号已复制',
       gitClean: '工作区干净，没有待提交的更改',
       gitNotRepo: '当前工作区不是 Git 仓库',
       gitNoGit: '未找到 git 命令，无法读取版本状态',
@@ -1796,16 +1817,314 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ── commit history ─────────────────────────────────────────────── */
+
+    function gitWhen(value) {
+      const date = new Date(value)
+      if (Number.isNaN(date.getTime())) return String(value ?? '')
+      const elapsed = Date.now() - date.getTime()
+      if (elapsed >= 0 && elapsed < 60 * 1000) return '刚刚'
+      if (elapsed >= 0 && elapsed < 60 * 60 * 1000) return Math.floor(elapsed / (60 * 1000)) + ' 分钟前'
+      if (elapsed >= 0 && elapsed < 24 * 60 * 60 * 1000) return Math.floor(elapsed / (60 * 60 * 1000)) + ' 小时前'
+      if (elapsed >= 0 && elapsed < 7 * 24 * 60 * 60 * 1000) return Math.floor(elapsed / (24 * 60 * 60 * 1000)) + ' 天前'
+      const pad = (part) => String(part).padStart(2, '0')
+      return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+        + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+    }
+
+    function gitRefLabel(ref) {
+      return String(ref ?? '')
+        .replace(/^HEAD -> /, '')
+        .replace(/^tag: /, '')
+        .replace(/^origin\//, '')
+    }
+
+    /**
+     * Recent commits for the third explorer tab. The Host route is
+     * `GET /idea-shell/api/gitlog?root=...`; history changes rarely, so this
+     * view refreshes with the toolbar button and after a successful save.
+     */
+    function GitHistoryPanel(props) {
+      const { cwd, refreshToken, onOpenCommit } = props
+      const [snapshot, setSnapshot] = useState(null)
+      const [error, setError] = useState(null)
+      const [busy, setBusy] = useState(true)
+      const [nonce, setNonce] = useState(0)
+      const [limit, setLimit] = useState(80)
+      const [filter, setFilter] = useState('')
+      const [expanded, setExpanded] = useState(null)
+      const [details, setDetails] = useState({})
+      const [detailNonce, setDetailNonce] = useState(0)
+      const [copied, setCopied] = useState(null)
+
+      useEffect(() => {
+        setLimit(80)
+        setExpanded(null)
+        setDetails({})
+        setFilter('')
+      }, [cwd])
+
+      useEffect(() => {
+        if (!cwd) {
+          setSnapshot(null)
+          setError(null)
+          setBusy(false)
+          return undefined
+        }
+        let live = true
+        setBusy(true)
+        setError(null)
+        setSnapshot((current) => (current && current.cwd === cwd ? current : null))
+        const url = new URL('idea-shell/api/gitlog', document.baseURI)
+        url.searchParams.set('root', cwd)
+        url.searchParams.set('limit', String(limit))
+        fetch(url, { cache: 'no-store' })
+          .then(async (response) => {
+            const json = await response.json()
+            if (!response.ok || !json || json.ok !== true) {
+              throw new Error(json?.error?.message || ('HTTP ' + response.status))
+            }
+            return json.value
+          })
+          .then((value) => { if (live) setSnapshot(value) })
+          .catch((cause) => { if (live) setError(cause instanceof Error ? cause.message : String(cause)) })
+          .finally(() => { if (live) setBusy(false) })
+        return () => { live = false }
+      }, [cwd, nonce, refreshToken, limit])
+
+      useEffect(() => {
+        if (!expanded || !cwd) return undefined
+        if (details[expanded]) return undefined
+        let live = true
+        setDetails((current) => ({ ...current, [expanded]: { status: 'loading', value: null, message: null } }))
+        const url = new URL('idea-shell/api/gitcommit', document.baseURI)
+        url.searchParams.set('root', cwd)
+        url.searchParams.set('rev', expanded)
+        fetch(url, { cache: 'no-store' })
+          .then(async (response) => {
+            const json = await response.json()
+            if (!response.ok || !json || json.ok !== true) {
+              throw new Error(json?.error?.message || ('HTTP ' + response.status))
+            }
+            return json.value
+          })
+          .then((value) => {
+            if (live) setDetails((current) => ({ ...current, [expanded]: { status: 'ready', value, message: null } }))
+          })
+          .catch((cause) => {
+            if (live) {
+              setDetails((current) => ({
+                ...current,
+                [expanded]: { status: 'error', value: null, message: cause instanceof Error ? cause.message : String(cause) },
+              }))
+            }
+          })
+        return () => { live = false }
+      }, [expanded, cwd, detailNonce])
+
+      const copyHash = useCallback((hash) => {
+        if (!hash) return
+        Promise.resolve(navigator.clipboard?.writeText(hash))
+          .then(() => {
+            setCopied(hash)
+            window.setTimeout(() => setCopied((current) => (current === hash ? null : current)), 1400)
+          })
+          .catch(() => {})
+      }, [])
+
+      if (!cwd) return h('div', { className: 'idea-note' }, COPY.noWorkspace)
+      if (error) {
+        return h('div', { className: 'idea-git-state' },
+          h('div', { className: 'idea-note' }, COPY.gitHistoryError + '：' + error),
+          h('button', { className: 'idea-btn', onClick: () => setNonce((value) => value + 1) }, COPY.retry),
+        )
+      }
+      if (!snapshot) return h('div', { className: 'idea-note' }, busy ? COPY.loading : COPY.gitHistoryError)
+      if (!snapshot.isRepo) {
+        const message = snapshot.code === 'git-not-found'
+          ? COPY.gitNoGit
+          : snapshot.code === 'not-a-repo'
+            ? COPY.gitNotRepo
+            : COPY.gitHistoryError + (snapshot.message ? '：' + snapshot.message : '')
+        return h('div', { className: 'idea-git-state' },
+          h('div', { className: 'idea-note' }, message),
+          h('button', { className: 'idea-btn', onClick: () => setNonce((value) => value + 1) }, COPY.retry),
+        )
+      }
+
+      const commits = Array.isArray(snapshot.commits) ? snapshot.commits : []
+      const needle = filter.trim().toLowerCase()
+      const visible = needle === ''
+        ? commits
+        : commits.filter((commit) => [commit.subject, commit.author, commit.hash, commit.shortHash]
+          .some((value) => String(value ?? '').toLowerCase().includes(needle)))
+
+      const toggle = (hash) => setExpanded((current) => (current === hash ? null : hash))
+      const retryDetail = (hash) => {
+        setDetails((current) => {
+          const next = { ...current }
+          delete next[hash]
+          return next
+        })
+        setDetailNonce((value) => value + 1)
+      }
+
+      const renderDetail = (commit) => {
+        const entry = details[commit.hash]
+        if (!entry || entry.status === 'loading') {
+          return h('div', { className: 'idea-commit-body' }, h('div', { className: 'idea-note' }, COPY.gitHistoryLoading))
+        }
+        if (entry.status === 'error') {
+          return h('div', { className: 'idea-commit-body' },
+            h('div', { className: 'idea-note' }, COPY.gitHistoryDetailError + '：' + entry.message),
+            h('button', { className: 'idea-btn', onClick: () => retryDetail(commit.hash) }, COPY.retry),
+          )
+        }
+        const value = entry.value || {}
+        const files = Array.isArray(value.files) ? value.files : []
+        return h('div', { className: 'idea-commit-body' },
+          value.body ? h('pre', { className: 'idea-commit-message' }, value.body) : null,
+          h('div', { className: 'idea-commit-info' },
+            h('span', null, COPY.gitHistoryAuthor + '：' + (value.author || '')),
+            value.authorEmail ? h('span', null, '<' + value.authorEmail + '>') : null,
+            h('span', null, COPY.gitHistoryCommitted + ' ' + (value.commitDate ? new Date(value.commitDate).toLocaleString() : '')),
+          ),
+          h('div', { className: 'idea-commit-hash-row' },
+            h('code', null, value.hash || commit.hash),
+            h('button', {
+              className: 'idea-btn idea-iconbtn',
+              title: COPY.gitHistoryCopyHash,
+              onClick: () => copyHash(value.hash || commit.hash),
+            }, copied === (value.hash || commit.hash) ? COPY.gitHistoryCopied : '⧉'),
+          ),
+          h('div', { className: 'idea-commit-files-head' },
+            COPY.gitHistoryFiles,
+            h('span', { className: 'idea-git-section-count' }, files.length),
+          ),
+          files.length === 0
+            ? h('div', { className: 'idea-note' }, COPY.gitHistoryNoFiles)
+            : h('div', { className: 'idea-commit-files' },
+              files.map((file) => h('button', {
+                key: (file.origPath || '') + ':' + file.path + ':' + file.status,
+                type: 'button',
+                className: 'idea-commit-file',
+                title: COPY.gitHistoryDiff,
+                onClick: () => onOpenCommit && onOpenCommit({
+                  rev: value.hash || commit.hash,
+                  shortHash: value.shortHash || commit.shortHash,
+                  path: file.path,
+                  subject: value.subject || commit.subject,
+                }),
+              },
+                h('span', { className: 'idea-commit-filestatus', 'data-status': file.status }, file.status || 'M'),
+                h('span', { className: 'idea-commit-filename' }, file.path),
+                file.origPath ? h('span', { className: 'idea-commit-filefrom' }, '← ' + file.origPath) : null,
+                h('span', { className: 'idea-commit-filecount' },
+                  file.binary ? COPY.binary : '+' + (file.additions ?? 0) + ' −' + (file.deletions ?? 0)),
+              )),
+            ),
+          h('button', {
+            className: 'idea-btn idea-commit-diffbtn',
+            onClick: () => onOpenCommit && onOpenCommit({
+              rev: value.hash || commit.hash,
+              shortHash: value.shortHash || commit.shortHash,
+              path: files[0] ? files[0].path : '',
+              subject: value.subject || commit.subject,
+            }),
+            disabled: files.length === 0,
+          }, COPY.gitHistoryDiff),
+        )
+      }
+
+      return h('div', { className: 'idea-history' },
+        h('div', { className: 'idea-history-head' },
+          h('span', { className: 'idea-history-branch' },
+            h('span', { className: 'idea-git-branchicon' }, '⎇'),
+            snapshot.branch || COPY.gitDetached,
+          ),
+          h('span', { className: 'idea-history-count' },
+            visible.length + ' ' + COPY.gitHistoryCount
+            + (needle ? ' / ' + commits.length : '')),
+        ),
+        h('div', { className: 'idea-history-filter' },
+          h(Icon, { name: 'search', size: 12 }),
+          h('input', {
+            className: 'idea-history-input',
+            value: filter,
+            placeholder: COPY.gitHistoryFilter,
+            spellCheck: false,
+            'aria-label': COPY.gitHistoryFilter,
+            onChange: (event) => setFilter(event.currentTarget.value),
+          }),
+          filter ? h('button', {
+            className: 'idea-btn idea-iconbtn',
+            title: COPY.close,
+            onClick: () => setFilter(''),
+          }, h(Icon, { name: 'close', size: 11 })) : null,
+        ),
+        commits.length === 0
+          ? h('div', { className: 'idea-note' }, COPY.gitHistoryEmpty)
+          : visible.length === 0
+            ? h('div', { className: 'idea-note' }, COPY.gitHistoryNoMatch)
+            : h('div', { className: 'idea-history-list' },
+              visible.map((commit) => {
+                const open = expanded === commit.hash
+                return h('div', {
+                  key: commit.hash,
+                  className: 'idea-commit',
+                  'data-open': open ? '' : undefined,
+                },
+                  h('button', {
+                    type: 'button',
+                    className: 'idea-commit-head',
+                    title: commit.hash,
+                    onClick: () => toggle(commit.hash),
+                  },
+                    h('div', { className: 'idea-commit-main' },
+                      h('span', { className: 'idea-commit-subject' }, commit.subject || '(无提交说明)'),
+                      h('span', { className: 'idea-commit-hash' }, commit.shortHash || commit.hash.slice(0, 7)),
+                    ),
+                    h('div', { className: 'idea-commit-meta' },
+                      h('span', { className: 'idea-commit-author' }, commit.author || ''),
+                      h('span', { className: 'idea-commit-time', title: commit.date }, gitWhen(commit.authorDate || commit.date)),
+                      (commit.refs || []).map((ref) => h('span', {
+                        key: ref,
+                        className: 'idea-commit-ref',
+                        'data-head': /HEAD/.test(ref) ? '' : undefined,
+                      }, gitRefLabel(ref))),
+                    ),
+                  ),
+                  h('button', {
+                    type: 'button',
+                    className: 'idea-commit-copy',
+                    title: copied === commit.hash ? COPY.gitHistoryCopied : COPY.gitHistoryCopyHash,
+                    onClick: () => copyHash(commit.hash),
+                  }, copied === commit.hash ? '✓' : '⧉'),
+                  open ? renderDetail(commit) : null,
+                )
+              }),
+            ),
+        snapshot.hasMore
+          ? h('button', {
+            className: 'idea-btn idea-history-more',
+            disabled: busy,
+            onClick: () => setLimit((value) => value + 80),
+          }, busy ? COPY.loading : COPY.gitHistoryLoadMore)
+          : null,
+      )
+    }
+
     /* ── version-control diff ────────────────────────────────────────── */
 
     /** One hunk row: both line numbers, the sign, then the text itself. */
     function DiffRow({ row, onJump }) {
       const target = row.newLine === null ? row.oldLine : row.newLine
+      const jumpable = Boolean(onJump) && target !== null && target !== undefined
       return h('div', {
         className: 'idea-diffrow',
         'data-type': row.type,
-        title: COPY.diffJumpHint,
-        onClick: target === null || target === undefined ? undefined : () => onJump(target),
+        title: jumpable ? COPY.diffJumpHint : undefined,
+        onClick: jumpable ? () => onJump(target) : undefined,
       },
         h('span', { className: 'idea-diffln' }, row.oldLine === null ? '' : String(row.oldLine)),
         h('span', { className: 'idea-diffln' }, row.newLine === null ? '' : String(row.newLine)),
@@ -1924,6 +2243,92 @@ window.__ModuleLoader__.load({
         : null
 
       return h('div', { className: 'idea-diffview' }, bar, content)
+    }
+
+    /**
+     * Read-only diff of one file in a historical commit. The Host resolves
+     * the first parent and returns the same hunk shape as the working-tree
+     * diff, so the rows reuse DiffRow without caret navigation.
+     */
+    function CommitDiffView({ cwd, rev, path, shortHash }) {
+      const [state, setState] = useState({ status: 'loading', value: null, message: null })
+      const [nonce, setNonce] = useState(0)
+
+      useEffect(() => {
+        if (!cwd || !rev || !path) {
+          setState({ status: 'error', value: null, message: COPY.noWorkspace })
+          return undefined
+        }
+        let live = true
+        setState((current) => ({ status: current.value ? 'ready' : 'loading', value: current.value, message: null }))
+        const url = new URL('idea-shell/api/gitcommitdiff', document.baseURI)
+        url.searchParams.set('root', cwd)
+        url.searchParams.set('rev', rev)
+        url.searchParams.set('path', path)
+        fetch(url, { cache: 'no-store' })
+          .then(async (response) => {
+            const json = await response.json()
+            if (!response.ok || !json || json.ok !== true) {
+              throw new Error(json?.error?.message || ('HTTP ' + response.status))
+            }
+            return json.value
+          })
+          .then((value) => { if (live) setState({ status: 'ready', value, message: null }) })
+          .catch((cause) => {
+            if (live) setState({ status: 'error', value: null, message: cause instanceof Error ? cause.message : String(cause) })
+          })
+        return () => { live = false }
+      }, [cwd, rev, path, nonce])
+
+      const value = state.value
+      let content
+      if (state.status === 'loading') {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffLoading)
+      } else if (state.status === 'error') {
+        content = h('div', { className: 'idea-empty' },
+          h(Icon, { name: 'file', size: 36 }),
+          h('div', { className: 'idea-empty-title' }, COPY.diffFailed),
+          h('div', { className: 'idea-empty-hint' }, state.message || ''),
+          h('button', { className: 'idea-btn idea-retry', onClick: () => setNonce((n) => n + 1) }, COPY.retry),
+        )
+      } else if (!value || value.isRepo === false) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffNoRepo)
+      } else if (value.outside) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffOutside)
+      } else if (value.binary) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.diffBinary)
+      } else if (value.empty) {
+        content = h('div', { className: 'idea-note idea-note-center' }, COPY.gitHistoryNoFiles)
+      } else {
+        content = h('div', { className: 'idea-diffscroll' },
+          value.hunks.map((hunk, index) => h('div', { key: 'hunk-' + index, className: 'idea-diffhunk' },
+            h('div', { className: 'idea-diffhead' },
+              h('span', null, hunk.header),
+              hunk.section ? h('span', { className: 'idea-diffhint' }, hunk.section) : null,
+            ),
+            hunk.lines.map((row, rowIndex) => h(DiffRow, {
+              key: 'row-' + index + '-' + rowIndex,
+              row,
+            })),
+          )),
+        )
+      }
+
+      return h('div', { className: 'idea-diffview' },
+        h('div', { className: 'idea-diffbar' },
+          h('span', { className: 'idea-diffbranch' }, '⎇ ' + (shortHash || String(rev).slice(0, 7))),
+          h('span', { className: 'idea-diffhint', title: COPY.gitHistoryDiffHint }, COPY.gitHistoryDiffHint),
+          h('span', { className: 'idea-diffplus' }, '+' + (value?.added ?? 0)),
+          h('span', { className: 'idea-diffminus' }, '−' + (value?.removed ?? 0)),
+          h('span', { className: 'idea-spacer' }),
+          h('button', {
+            className: 'idea-btn idea-iconbtn',
+            title: COPY.refresh,
+            onClick: () => setNonce((n) => n + 1),
+          }, h(Icon, { name: 'refresh' })),
+        ),
+        content,
+      )
     }
 
     /** Fallbacks used when a sibling plugin has not published its root hooks yet. */
@@ -2324,9 +2729,10 @@ window.__ModuleLoader__.load({
       const {
         remote, sessionId, cwd, path, treeHidden, onExpandTree, onClose, onOpenFile,
         onDirtyChange, mdMode, onMdModeChange, codeMode, onCodeModeChange,
-        wrap, onWrapChange, fontOffset, onFontOffsetChange, diffHint, onSaved,
+        wrap, onWrapChange, fontOffset, onFontOffsetChange, diffHint, onSaved, commit,
       } = props
       const kind = useMemo(() => fileKind(path), [path])
+      const inCommit = Boolean(commit && commit.rev)
       const [reloadToken, setReloadToken] = useState(0)
       const doc = useDocument(remote, sessionId, path, reloadToken)
       const [draft, setDraft] = useState('')
@@ -2378,9 +2784,9 @@ window.__ModuleLoader__.load({
       // A click in the version-control tab asks for this file's diff; the
       // nonce makes clicking the same file twice open the diff again.
       useEffect(() => {
-        if (!diffHint) return
+        if (!diffHint || inCommit) return
         setModeState('diff')
-      }, [diffHint])
+      }, [diffHint, inCommit])
 
       const save = useCallback(async () => {
         if (!ready || !dirty || saveStatus === 'saving') return
@@ -2506,7 +2912,7 @@ window.__ModuleLoader__.load({
       // Ctrl+F belongs to the open file. Capture phase keeps DSH's global
       // shortcut from opening a session search instead.
       useEffect(() => {
-        if (!ready) return undefined
+        if (!ready || inCommit) return undefined
         const handler = (event) => {
           if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f') return
           event.preventDefault()
@@ -2516,7 +2922,7 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('keydown', handler, true)
         return () => window.removeEventListener('keydown', handler, true)
-      }, [ready])
+      }, [ready, inCommit])
 
       useEffect(() => {
         if (!findOpen) return undefined
@@ -2566,7 +2972,16 @@ window.__ModuleLoader__.load({
       }, [kind.markdown, onMdModeChange, onCodeModeChange])
 
       let body
-      if (doc.status === 'loading') {
+      if (inCommit) {
+        body = h('div', { className: 'idea-preview-body' },
+          h(CommitDiffView, {
+            cwd,
+            rev: commit.rev,
+            path: commit.path || path,
+            shortHash: commit.shortHash,
+          }),
+        )
+      } else if (doc.status === 'loading') {
         body = h('div', { className: 'idea-preview-body' }, h('div', { className: 'idea-note idea-note-center' }, COPY.loading))
       } else if (doc.status === 'error') {
         const code = String(doc.error?.code ?? '')
@@ -2678,7 +3093,7 @@ window.__ModuleLoader__.load({
         )
       }
 
-      const statusbar = ready
+      const statusbar = !inCommit && ready
         ? h(StatusBar, {
           path,
           kind,
@@ -2700,21 +3115,22 @@ window.__ModuleLoader__.load({
           dirty ? h('span', { className: 'idea-dirty', title: COPY.unsaved }, '●') : null,
           // The strip above already carries the file name; the bar keeps the
           // breadcrumb (the name itself when the file sits at the root).
-          h('span', { className: 'idea-bar-path', title: path }, dir || name),
+          h('span', { className: 'idea-bar-path', title: path },
+            (inCommit ? (commit.shortHash || String(commit.rev).slice(0, 7)) + ' · ' : '') + (dir || name)),
           h('span', { className: 'idea-spacer' }),
-          ready ? h(ModeTabs, { options: modeOptions, value: mode, onChange: setMode }) : null,
-          ready ? iconButton('wrap', wrap ? COPY.wrapOn : COPY.wrapOff, () => onWrapChange(!wrap), {
+          ready && !inCommit ? h(ModeTabs, { options: modeOptions, value: mode, onChange: setMode }) : null,
+          !inCommit && ready ? iconButton('wrap', wrap ? COPY.wrapOn : COPY.wrapOff, () => onWrapChange(!wrap), {
             'data-active': wrap ? '' : undefined,
           }) : null,
           h(FontControl, { offset: fontOffset, onChange: onFontOffsetChange }),
-          ready ? iconButton('save', COPY.save, save, {
+          !inCommit && ready ? iconButton('save', COPY.save, save, {
             disabled: !dirty || saveStatus === 'saving' ? true : undefined,
             'data-dirty': dirty ? '' : undefined,
           }) : null,
-          iconButton('refresh', COPY.refresh, reload),
+          inCommit ? null : iconButton('refresh', COPY.refresh, reload),
           iconButton('close', COPY.close, close),
         ),
-        findOpen && ready ? h(FindBar, {
+        findOpen && ready && !inCommit ? h(FindBar, {
           query: findQuery,
           onQueryChange: changeFindQuery,
           caseSensitive: findCase,
@@ -3136,6 +3552,141 @@ window.__ModuleLoader__.load({
   overflow: hidden; text-overflow: ellipsis;
 }
 #idea-shell-root .idea-git-state { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+#idea-shell-root .idea-history {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  font-size: 12.5px;
+}
+#idea-shell-root .idea-history-head {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+  flex: 0 0 auto;
+  background: var(--dsw-alias-bg-base, #fff);
+}
+#idea-shell-root .idea-history-branch {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+  font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-history-count {
+  margin-left: auto; opacity: .5; font-size: 10.5px; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+#idea-shell-root .idea-history-filter {
+  display: flex; align-items: center; gap: 5px; padding: 4px 8px;
+  flex: 0 0 auto; border-bottom: 1px solid color-mix(in srgb, currentColor 7%, transparent);
+  color: color-mix(in srgb, currentColor 55%, transparent);
+}
+#idea-shell-root .idea-history-input {
+  flex: 1 1 auto; min-width: 0; height: 24px; padding: 0 6px;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 5px; background: transparent; color: inherit; font: inherit;
+  font-size: 11.5px; outline: none;
+}
+#idea-shell-root .idea-history-input:focus {
+  border-color: color-mix(in srgb, #b0742a 55%, transparent);
+}
+#idea-shell-root .idea-history-list {
+  flex: 1 1 auto; min-height: 0; overflow: auto; padding: 2px 0 10px;
+}
+#idea-shell-root .idea-commit {
+  position: relative; border-bottom: 1px solid color-mix(in srgb, currentColor 5%, transparent);
+}
+#idea-shell-root .idea-commit[data-open] {
+  background: color-mix(in srgb, currentColor 4%, transparent);
+}
+#idea-shell-root .idea-commit-head {
+  appearance: none; display: block; width: 100%; padding: 6px 30px 6px 10px;
+  border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+#idea-shell-root .idea-commit-head:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
+#idea-shell-root .idea-commit-copy {
+  position: absolute; top: 5px; right: 6px; width: 20px; height: 20px;
+  border: 0; border-radius: 5px; background: transparent; color: inherit;
+  opacity: .35; cursor: pointer; font-size: 12px; line-height: 20px;
+}
+#idea-shell-root .idea-commit-copy:hover {
+  opacity: .9; background: color-mix(in srgb, currentColor 8%, transparent);
+}
+#idea-shell-root .idea-commit-main {
+  display: flex; align-items: baseline; gap: 8px; min-width: 0;
+}
+#idea-shell-root .idea-commit-subject {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: 12.5px;
+}
+#idea-shell-root .idea-commit-hash {
+  flex: 0 0 auto; font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: 10.5px; opacity: .45;
+}
+#idea-shell-root .idea-commit-meta {
+  display: flex; align-items: center; gap: 6px; margin-top: 2px;
+  font-size: 10.5px; opacity: .55; min-width: 0; white-space: nowrap;
+}
+#idea-shell-root .idea-commit-author {
+  overflow: hidden; text-overflow: ellipsis; max-width: 45%;
+}
+#idea-shell-root .idea-commit-time { flex: 0 0 auto; }
+#idea-shell-root .idea-commit-ref {
+  flex: 0 0 auto; padding: 0 4px; border-radius: 6px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-size: 9.5px; opacity: .85;
+}
+#idea-shell-root .idea-commit-ref[data-head] {
+  color: #b0742a; background: color-mix(in srgb, #b0742a 16%, transparent);
+}
+#idea-shell-root .idea-commit-body {
+  padding: 2px 10px 10px; border-top: 1px solid color-mix(in srgb, currentColor 6%, transparent);
+  font-size: 11.5px;
+}
+#idea-shell-root .idea-commit-message {
+  margin: 0 0 4px; padding: 0; white-space: pre-wrap; word-break: break-word;
+  font: inherit; font-size: 11.5px; opacity: .9;
+}
+#idea-shell-root .idea-commit-info {
+  display: flex; flex-wrap: wrap; gap: 2px 8px; opacity: .55; font-size: 10.5px;
+  margin-bottom: 4px;
+}
+#idea-shell-root .idea-commit-hash-row {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+  font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
+  font-size: 10.5px; opacity: .75;
+}
+#idea-shell-root .idea-commit-hash-row code {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-commit-files-head {
+  display: flex; align-items: center; gap: 6px; margin: 8px 0 3px;
+  font-weight: 600; font-size: 11.5px;
+}
+#idea-shell-root .idea-commit-files { display: flex; flex-direction: column; }
+#idea-shell-root .idea-commit-file {
+  appearance: none; display: flex; align-items: center; gap: 5px; width: 100%;
+  padding: 3px 4px; border: 0; border-radius: 4px; background: none;
+  color: inherit; font: inherit; font-size: 11.5px; text-align: left; cursor: pointer;
+  min-width: 0;
+}
+#idea-shell-root .idea-commit-file:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-commit-filestatus {
+  flex: 0 0 auto; width: 13px; text-align: center; font-weight: 700; font-size: 10.5px;
+  color: #2f7d4f;
+}
+#idea-shell-root .idea-commit-filestatus[data-status="D"] { color: #b04a4a; }
+#idea-shell-root .idea-commit-filestatus[data-status="R"],
+#idea-shell-root .idea-commit-filestatus[data-status="C"] { color: #8a6a2a; }
+#idea-shell-root .idea-commit-filename {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-commit-filefrom {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; opacity: .45; font-size: 10.5px; max-width: 40%;
+}
+#idea-shell-root .idea-commit-filecount {
+  flex: 0 0 auto; opacity: .55; font-size: 10.5px; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+#idea-shell-root .idea-commit-diffbtn { margin-top: 7px; }
+#idea-shell-root .idea-history-more {
+  flex: 0 0 auto; margin: 6px 10px 10px; width: calc(100% - 20px);
+}
 #idea-shell-root .idea-tree {
   flex: 1 1 auto; min-height: 0; overflow: auto; font-size: 12.5px;
 }
@@ -4238,9 +4789,14 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             return stored === 'edit' || stored === 'split' ? stored : 'preview'
           })
           const [codeMode, setCodeMode] = useState(() => (readPreference(CODE_MODE_KEY, 'read') === 'edit' ? 'edit' : 'read'))
-          const [view, setView] = useState(() => (readPreference(EXPLORER_VIEW_KEY, 'files') === 'git' ? 'git' : 'files'))
+          const [view, setView] = useState(() => {
+            const stored = readPreference(EXPLORER_VIEW_KEY, 'files')
+            return stored === 'git' || stored === 'history' ? stored : 'files'
+          })
           const [gitNonce, setGitNonce] = useState(0)
+          const [historyNonce, setHistoryNonce] = useState(0)
           const [diffTarget, setDiffTarget] = useState(null)
+          const [commitView, setCommitView] = useState(null)
           const dirtyRef = useRef(false)
           const [incomingPreview, setIncomingPreview] = useState(null)
 
@@ -4261,6 +4817,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
             setTreeHidden(false)
+            setCommitView(null)
             setTabs((previous) => mountTab(previous, incomingPreview.path, true))
             setSelected(incomingPreview.path)
             try { layout.closeRightbar() } catch {}
@@ -4270,6 +4827,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!nextId || nextId === sessionId) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
+            setCommitView(null)
             try {
               if (openWorkspaceSession !== null) openWorkspaceSession(nextId)
               else console.warn('[idea-shell] uiWorkspace is not ready yet')
@@ -4348,6 +4906,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!next) return
             const wantsDiff = Boolean(options && options.diff)
             const pin = Boolean(options && options.pin)
+            setCommitView(null)
             if (next === selected) {
               // Still honour the request when the file is already open.
               if (pin) setTabs((previous) => mountTab(previous, next, true))
@@ -4368,8 +4927,26 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (next === selected) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
+            setCommitView(null)
             setSelected(next)
           }, [selected])
+
+          /** Open one changed file of a historical commit in the center pane. */
+          const openCommitFile = useCallback((target) => {
+            if (!target || !target.path || !target.rev) return
+            if (dirtyRef.current && !window.confirm(COPY.discard)) return
+            dirtyRef.current = false
+            setTreeHidden(false)
+            setTabs((previous) => mountTab(previous, target.path, true))
+            setSelected(target.path)
+            setCommitView({
+              rev: target.rev,
+              shortHash: target.shortHash || String(target.rev).slice(0, 7),
+              path: target.path,
+              subject: target.subject || '',
+              nonce: Date.now(),
+            })
+          }, [])
 
           const closeTab = useCallback((target) => {
             const index = tabs.findIndex((tab) => tab.path === target)
@@ -4378,6 +4955,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             const rest = tabs.filter((tab) => tab.path !== target)
             dirtyRef.current = false
             setTabs(rest)
+            if (target === selected) setCommitView(null)
             if (target !== selected) return
             const neighbour = rest[index] || rest[index - 1] || null
             setSelected(neighbour ? neighbour.path : null)
@@ -4442,13 +5020,27 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                   'aria-selected': view === 'git' ? 'true' : 'false',
                   onClick: () => changeView('git'),
                 }, COPY.git),
+                h('button', {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'idea-explorer-tab',
+                  'data-active': view === 'history' ? '' : undefined,
+                  'aria-selected': view === 'history' ? 'true' : 'false',
+                  onClick: () => changeView('history'),
+                  title: COPY.gitHistoryHint,
+                }, COPY.gitHistory),
               ),
               h('span', { className: 'idea-spacer' }),
               h('button', {
                 className: 'idea-btn idea-iconbtn',
-                title: view === 'git' ? COPY.git + ' — ' + COPY.refresh : COPY.refresh,
+                title: view === 'git'
+                  ? COPY.git + ' — ' + COPY.refresh
+                  : view === 'history'
+                    ? COPY.gitHistory + ' — ' + COPY.refresh
+                    : COPY.refresh,
                 onClick: () => {
                   if (view === 'git') setGitNonce((value) => value + 1)
+                  else if (view === 'history') setHistoryNonce((value) => value + 1)
                   else tree.refresh(sessionId, ROOT)
                 },
               }, h(Icon, { name: 'refresh' })),
@@ -4464,7 +5056,13 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 refreshToken: gitNonce,
                 onOpen: (next) => openFile(next, { diff: true, pin: true }),
               })
-              : !sessionId
+              : view === 'history'
+                ? h(GitHistoryPanel, {
+                  cwd,
+                  refreshToken: historyNonce,
+                  onOpenCommit: openCommitFile,
+                })
+                : !sessionId
                 ? h('div', { className: 'idea-note' }, COPY.noWorkspace)
                 : !cwd
                   ? h('div', { className: 'idea-note' }, COPY.noWorkspace)
@@ -4494,11 +5092,12 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }),
             selected && sessionId && cwd
               ? h(FileWorkspace, {
-                key: sessionId + ':' + selected,
+                key: sessionId + ':' + selected + ':' + (commitView && commitView.path === selected ? commitView.rev : ''),
                 remote,
                 sessionId,
                 cwd,
                 path: selected,
+                commit: commitView && commitView.path === selected ? commitView : null,
                 treeHidden,
                 onExpandTree: () => setTreeHidden(false),
                 onClose: closeFile,
@@ -4513,7 +5112,10 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 fontOffset,
                 onFontOffsetChange: changeFontOffset,
                 diffHint: diffTarget && diffTarget.path === selected ? diffTarget.nonce : 0,
-                onSaved: () => setGitNonce((value) => value + 1),
+                onSaved: () => {
+                  setGitNonce((value) => value + 1)
+                  setHistoryNonce((value) => value + 1)
+                },
               })
               : h(EmptyPane, { treeHidden, onExpandTree: () => setTreeHidden(false) }),
           )

@@ -12,6 +12,7 @@
  * outside the workspace Remote:
  *
  *   GET /idea-shell/api/git?root=<workspace> -> { ok: true, value: GitSnapshot }
+ *   GET /idea-shell/api/gitlog?root=<workspace> -> { ok: true, value: GitHistory }
  *
  * Clicking a changed file opens the diff for it, which is a third route:
  *
@@ -154,6 +155,203 @@ async function gitSnapshot(rootPath) {
     'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all',
   ])
   return { isRepo: true, root: top, cwd: rootPath, ...parseGitStatus(status, rootPath, top) }
+}
+
+/* ── commit history ──────────────────────────────────────────────────── */
+
+const LOG_LIMIT = 80
+const LOG_FIELD = '\x1f'
+const LOG_RECORD = '\x1e'
+
+function parseGitLog(output) {
+  return String(output ?? '')
+    .split(LOG_RECORD)
+    .map((record) => record.replace(/^[\r\n]+/, ''))
+    .filter((record) => record !== '')
+    .map((record) => {
+      const [hash, shortHash, author, date, subject, refs] = record.split(LOG_FIELD)
+      return {
+        hash: hash ?? '',
+        shortHash: shortHash ?? '',
+        author: author ?? '',
+        date: date ?? '',
+        subject: subject ?? '',
+        refs: String(refs ?? '').split(',').map((ref) => ref.trim()).filter(Boolean),
+      }
+    })
+}
+
+/** Read the recent commit list for the history tab. */
+async function gitHistory(rootPath, limit = LOG_LIMIT, skip = 0) {
+  const top = (await runGit(rootPath, ['rev-parse', '--show-toplevel'])).trim()
+  let branch = null
+  try {
+    branch = (await runGit(top, ['symbolic-ref', '--short', '-q', 'HEAD'])).trim() || null
+  } catch {
+    try {
+      branch = (await runGit(top, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim() || null
+    } catch {
+      branch = null
+    }
+  }
+  let output
+  try {
+    output = await runGit(top, [
+      'log', '-n', String(limit + 1), '--skip=' + String(skip), '--date=iso-strict',
+      '--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%D%x1e',
+    ])
+  } catch (cause) {
+    const text = String(cause?.stderr || cause?.message || '')
+    if (/does not have any commits yet|unknown revision|bad revision/i.test(text)) {
+      return { isRepo: true, root: top, cwd: rootPath, branch, commits: [], hasMore: false }
+    }
+    throw cause
+  }
+  const commits = parseGitLog(output)
+  const hasMore = commits.length > limit
+  return {
+    isRepo: true,
+    root: top,
+    cwd: rootPath,
+    branch,
+    commits: commits.slice(0, limit),
+    hasMore,
+  }
+}
+
+/** Resolve a user-supplied revision to a full commit id, or throw. */
+async function resolveCommit(top, rev) {
+  const value = String(rev ?? '').trim()
+  if (!/^[0-9a-f]{4,40}$/i.test(value)) throw new Error('invalid revision')
+  return (await runGit(top, ['rev-parse', '--verify', value + '^{commit}'])).trim()
+}
+
+/** First parent of a commit, or null for a root commit. */
+async function firstParent(top, hash) {
+  try {
+    return (await runGit(top, ['rev-parse', '--verify', hash + '^'])).trim()
+  } catch {
+    return null
+  }
+}
+
+function parseNameStatus(output) {
+  const fields = String(output ?? '').split('\0')
+  const files = []
+  for (let index = 0; index < fields.length; index += 1) {
+    const status = fields[index]
+    if (!status) continue
+    const code = status.slice(0, 1).toUpperCase()
+    if (code === 'R' || code === 'C') {
+      const from = fields[index + 1] ?? ''
+      const to = fields[index + 2] ?? ''
+      index += 2
+      files.push({ status: code, path: to, origPath: from })
+    } else {
+      const path = fields[index + 1] ?? ''
+      index += 1
+      if (path) files.push({ status: code, path, origPath: null })
+    }
+  }
+  return files
+}
+
+function parseNumstat(output) {
+  const stats = new Map()
+  for (const line of String(output ?? '').split('\n')) {
+    if (!line) continue
+    const [added, removed, ...rest] = line.split('\t')
+    const raw = rest.join('\t')
+    if (!raw) continue
+    const path = raw.includes(' => ') ? raw.slice(raw.lastIndexOf(' => ') + 4) : raw
+    stats.set(path, {
+      additions: added === '-' ? 0 : Number(added) || 0,
+      deletions: removed === '-' ? 0 : Number(removed) || 0,
+      binary: added === '-' || removed === '-',
+    })
+  }
+  return stats
+}
+
+/** One commit's metadata plus its changed-file list. */
+async function gitCommit(rootPath, rev) {
+  const top = (await runGit(rootPath, ['rev-parse', '--show-toplevel'])).trim()
+  const hash = await resolveCommit(top, rev)
+  const meta = await runGit(top, [
+    'show', '-s', '--date=iso-strict',
+    '--pretty=format:%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%s%x1f%b%x1f%D',
+    hash,
+  ])
+  const [full, shortHash, author, authorEmail, authorDate, committer, committerEmail, commitDate, subject, body, refs] =
+    String(meta).split('\x1f')
+  const parent = await firstParent(top, hash)
+  const range = parent ? [parent, hash] : null
+  const names = await runGit(top, range
+    ? ['diff', '--name-status', '-M', '-z', range[0], range[1]]
+    : ['show', '--format=', '--name-status', '-z', hash])
+  const nums = await runGit(top, range
+    ? ['diff', '--numstat', '-M', range[0], range[1]]
+    : ['show', '--format=', '--numstat', hash])
+  const stats = parseNumstat(nums)
+  const files = parseNameStatus(names).map((file) => ({
+    ...file,
+    ...(stats.get(file.path) || { additions: 0, deletions: 0, binary: false }),
+  }))
+  return {
+    isRepo: true,
+    root: top,
+    cwd: rootPath,
+    hash: full,
+    shortHash,
+    author,
+    authorEmail,
+    authorDate,
+    committer,
+    committerEmail,
+    commitDate,
+    subject,
+    body,
+    refs: String(refs ?? '').split(',').map((ref) => ref.trim()).filter(Boolean),
+    parent,
+    files,
+  }
+}
+
+/** One file's diff inside a specific commit (against its first parent). */
+async function commitFileDiff(rootPath, rev, filePath) {
+  const top = (await runGit(rootPath, ['rev-parse', '--show-toplevel'])).trim()
+  const hash = await resolveCommit(top, rev)
+  const target = resolve(rootPath, filePath)
+  if (!inside(rootPath, target) || target === rootPath) {
+    return { isRepo: true, outside: true, rel: null, hunks: [], added: 0, removed: 0, empty: true }
+  }
+  const repoPath = relative(top, target)
+  const rel = repoPath.split(sep).join('/')
+  if (rel === '' || rel.startsWith('..') || isAbsolute(repoPath)) {
+    return { isRepo: true, outside: true, rel: null, hunks: [], added: 0, removed: 0, empty: true }
+  }
+  const parent = await firstParent(top, hash)
+  let output = ''
+  try {
+    output = parent
+      ? await runGit(top, ['diff', parent, hash, '--no-color', '--no-ext-diff', '--unified=3', '-M', '--', rel])
+      : await runGit(top, ['show', '--format=', '--no-color', '--no-ext-diff', '--unified=3', hash, '--', rel])
+  } catch {
+    output = ''
+  }
+  if (/^Binary files .* differ/im.test(String(output))) {
+    return { isRepo: true, rel, binary: true, hunks: [], added: 0, removed: 0, empty: false }
+  }
+  const parsed = parseUnifiedDiff(output)
+  return {
+    isRepo: true,
+    rel,
+    commit: hash,
+    shortHash: hash.slice(0, 7),
+    parent,
+    ...parsed,
+    empty: parsed.hunks.length === 0,
+  }
 }
 
 /* ── diffs ───────────────────────────────────────────────────────────── */
@@ -393,6 +591,87 @@ export function apply(ctx) {
             value = await gitSnapshot(workspace.rootPath)
           } catch (cause) {
             value = gitFailure(cause)
+          }
+          writeJson(res, 200, { ok: true, value })
+          return
+        }
+        if (method === 'gitlog') {
+          if (req.method !== 'GET') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          const url = new URL(req.url ?? '/', 'http://dsh.internal')
+          const workspace = await readWorkspaceRoot(url)
+          if (workspace.error) {
+            const [code, message, status] = workspace.error
+            failure(res, status, code, message)
+            return
+          }
+          let value
+          try {
+            const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || LOG_LIMIT))
+            const skip = Math.max(0, Number(url.searchParams.get('skip')) || 0)
+            value = await gitHistory(workspace.rootPath, limit, skip)
+          } catch (cause) {
+            value = gitFailure(cause)
+          }
+          writeJson(res, 200, { ok: true, value })
+          return
+        }
+        if (method === 'gitcommit') {
+          if (req.method !== 'GET') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          const url = new URL(req.url ?? '/', 'http://dsh.internal')
+          const workspace = await readWorkspaceRoot(url)
+          if (workspace.error) {
+            const [code, message, status] = workspace.error
+            failure(res, status, code, message)
+            return
+          }
+          const rev = url.searchParams.get('rev') ?? ''
+          if (!/^[0-9a-f]{4,40}$/i.test(rev)) {
+            failure(res, 400, 'bad-request', 'a commit hash is required')
+            return
+          }
+          let value
+          try {
+            value = await gitCommit(workspace.rootPath, rev)
+          } catch (cause) {
+            value = gitFailure(cause)
+          }
+          writeJson(res, 200, { ok: true, value })
+          return
+        }
+        if (method === 'gitcommitdiff') {
+          if (req.method !== 'GET') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          const url = new URL(req.url ?? '/', 'http://dsh.internal')
+          const workspace = await readWorkspaceRoot(url)
+          if (workspace.error) {
+            const [code, message, status] = workspace.error
+            failure(res, status, code, message)
+            return
+          }
+          const rev = url.searchParams.get('rev') ?? ''
+          const path = url.searchParams.get('path') ?? ''
+          if (!/^[0-9a-f]{4,40}$/i.test(rev) || path === '') {
+            failure(res, 400, 'bad-request', 'rev and path are required')
+            return
+          }
+          const target = resolve(workspace.rootPath, path)
+          if (!inside(workspace.rootPath, target) || target === workspace.rootPath) {
+            failure(res, 403, 'outside-workspace', 'refusing to read a diff outside the workspace')
+            return
+          }
+          let value
+          try {
+            value = await commitFileDiff(workspace.rootPath, rev, path)
+          } catch (cause) {
+            value = { ...gitFailure(cause), rel: null, hunks: [], added: 0, removed: 0, empty: false }
           }
           writeJson(res, 200, { ok: true, value })
           return
