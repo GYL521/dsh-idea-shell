@@ -6,3 +6,47 @@
 - insert:
     - id: idea-shell
       name: dsh-idea-shell
+
+# Companion bundles are installed as npm dependencies of this package. DSH
+# only activates direct profile dependencies, so mount them explicitly here.
+# Each row backs off when the profile already selected the companion bundle
+# itself, which keeps a normal standalone installation from double-mounting.
+- insert:
+    - id: idea-better-sidebar
+      name: 'dsh-better-sidebar'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'dsh-better-sidebar' && e.options.id !== 'idea-better-sidebar')"
+    - id: idea-dsh-market
+      name: 'dshmarket'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'dshmarket' && e.options.id !== 'idea-dsh-market')"
+    - id: idea-bili-native
+      name: 'billion-context'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'billion-context' && e.options.id !== 'idea-bili-native')"
+    - id: idea-bili-compaction-gate
+      name: 'billion-context/dsh-compaction-gate'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'billion-context/dsh-compaction-gate' && e.options.id !== 'idea-bili-compaction-gate')"
+
+# billion-context configuration normally carried by its own bundle patch.
+# Applying it twice is harmless, so it is unconditional.
+- id: compaction-basic
+  config:
+    auto: false
+- id: command-compact
+  disabled: true
+- id: preset-standard
+  inject: [biliBasicCompactionPolicy]
+- id: preset-ptc
+  inject: [biliBasicCompactionPolicy]
+- id: preset-minimal
+  inject: [biliBasicCompactionPolicy]
+- id: preset-cordis
+  inject: [biliBasicCompactionPolicy]
+- id: llm-deepseek
+  config:
+    retryPolicy:
+      mode: normal
+      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]
+- id: llm-deepseek-account
+  config:
+    retryPolicy:
+      mode: normal
+      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]

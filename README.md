@@ -20,10 +20,16 @@
 
 - 需要 **DSH >= 0.2.2-rc.5**（在 DSH Desktop 0.2.2-rc.5 上开发与测试）。
 - 本插件占用 `root` 槽位，**会替换默认布局**，因此安装包自带的补丁会禁用内置的 `ui-layout`。不要同时启用其它占用 `root`/整壳替换的布局插件。
-- 与 `dsh-better-sidebar` 这类会改写侧边栏/布局的插件可能冲突；如同时使用，请先只启用本插件确认可用。
+- 与 `dsh-better-sidebar` 这类会改写侧边栏/布局的插件已在本项目 profile 中同时启用验证；安装本插件时会默认一并安装并启用 `dsh-better-sidebar`、`billion-context`、`dshmarket`。如只想保留本插件，可在 设置 → 插件 中单独关闭它们。
 - 文本文件上限约 200 万字符 / 60 页；图片、PDF、Office 文件仍交给 DSH 自带的右侧预览。
 
 ## 安装
+
+安装本插件时，npm 会一并安装并启用以下三个配套插件，无需再单独安装：
+
+- `dsh-better-sidebar`：右侧边栏（文件树、编辑器、变更、任务、侧聊）
+- `billion-context`：长会话上下文压缩
+- `dshmarket`：插件市场
 
 ### DSH Desktop
 

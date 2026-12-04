@@ -1,6 +1,6 @@
 {
   "name": "dsh-idea-shell",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "description": "IDEA-style three-pane shell for the DeepSeek Harness web UI: workspace tree on the left, an editable file/Markdown editor in the center, and the conversation docked along the bottom. Includes Git status/history and in-editor search.",
   "license": "MIT",
@@ -24,6 +24,11 @@
   ],
   "engines": {
     "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "dependencies": {
+    "billion-context": "0.1.218",
+    "dsh-better-sidebar": "0.33.0",
+    "dshmarket": "1.85.1"
   },
   "exports": {
     ".": "./index.js",
