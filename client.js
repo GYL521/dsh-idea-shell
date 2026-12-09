@@ -1,5 +1,5 @@
 /**
- * dsh-idea-shell — an IDEA-style three-pane shell for the DSH Web GUI.
+ * @local/idea-shell — an IDEA-style three-pane shell for the DSH Web GUI.
  *
  *   ┌───────────────────────────┬──────────────────────────────────────┐
  *   │ workspace file tree       │ editor (view / edit / md preview)    │
@@ -113,6 +113,10 @@ window.__ModuleLoader__.load({
       copy: '复制代码',
       copyPath: '复制绝对路径',
       copiedPath: '已复制绝对路径',
+      revealFile: '文件资源管理器打开',
+      revealingFile: '正在打开资源管理器…',
+      revealedFile: '已打开所在目录',
+      revealFailed: '无法打开资源管理器',
       chars: '字符',
       line: '行',
       col: '列',
@@ -1004,6 +1008,32 @@ window.__ModuleLoader__.load({
       return payload.value ?? null
     }
 
+    /**
+     * Asks the Host to select a workspace path in the desktop file manager.
+     * Browsers cannot launch Explorer directly, so this goes through the same
+     * confined route as save/diff.
+     */
+    async function revealWorkspacePath(root, path) {
+      // Use GET for the same reason as the git/history reads: the desktop
+      // shell may load the GUI from a non-HTTP origin, and its request guard
+      // rejects cross-origin POSTs while allowing these same-origin GETs.
+      const url = new URL('idea-shell/api/reveal', document.baseURI)
+      url.searchParams.set('root', root)
+      url.searchParams.set('path', path)
+      const response = await fetch(url, { cache: 'no-store' })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        payload = null
+      }
+      if (!response.ok || !payload || payload.ok !== true) {
+        const message = payload && payload.error && payload.error.message
+        throw new Error(message || '打开资源管理器失败 (HTTP ' + response.status + ')')
+      }
+      return payload.value ?? null
+    }
+
     /** Splits a Remote failure into a human sentence. */
     const ERRORS = {
       'workspace-file/not-found': '文件不存在',
@@ -1213,7 +1243,7 @@ window.__ModuleLoader__.load({
           onClick,
           onDoubleClick,
           onContextMenu: onNodeMenu
-            ? (event) => onNodeMenu(event, absolutePath(cwd, path))
+            ? (event) => onNodeMenu(event, absolutePath(cwd, path), cwd)
             : undefined,
         },
           h('span', { className: 'idea-caret', 'data-open': isDir && open ? '' : undefined },
@@ -2368,7 +2398,7 @@ window.__ModuleLoader__.load({
       return cjk + latin
     }
 
-    function CodeReadView({ text, language, wrap }) {
+    function CodeReadView({ text, language, wrap, scrollRef }) {
       const lines = useMemo(() => String(text ?? '').split('\n'), [text])
       const highlighted = useMemo(() => {
         if (!text || text.length > HIGHLIGHT_MAX_CHARS) return null
@@ -2376,7 +2406,7 @@ window.__ModuleLoader__.load({
         if (language === 'markdown') return null
         return highlightToLines(text, language)
       }, [text, language])
-      return h('div', { className: 'idea-scroll' },
+      return h('div', { className: 'idea-scroll', ref: scrollRef },
         h('div', { className: 'idea-codewrap' },
           wrap ? null : h('div', { className: 'idea-gutter' },
             h('div', null, lines.map((_, index) => h('div', { key: index }, index + 1)))),
@@ -2406,6 +2436,84 @@ window.__ModuleLoader__.load({
         from = at + Math.max(1, needle.length)
       }
       return hits
+    }
+
+    // Rendered preview/read modes do not have a textarea, so find results are
+    // painted with the CSS Custom Highlight API instead of DOM mutation. That
+    // keeps React's rendered markdown intact while still marking every hit.
+    const FIND_SKIP = '.idea-findbar, .idea-gutter, .idea-pane-bar, button, input, textarea, script, style'
+
+    function collectFindText(root) {
+      const nodes = []
+      if (!root || typeof document === 'undefined') return { nodes, text: '' }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (!node.nodeValue) return NodeFilter.FILTER_REJECT
+          const parent = node.parentElement
+          if (!parent || parent.closest(FIND_SKIP)) return NodeFilter.FILTER_REJECT
+          if (parent.closest('[aria-hidden="true"], [hidden]')) return NodeFilter.FILTER_REJECT
+          const style = window.getComputedStyle(parent)
+          if (style.display === 'none' || style.visibility === 'hidden') return NodeFilter.FILTER_REJECT
+          return NodeFilter.FILTER_ACCEPT
+        },
+      })
+      let text = ''
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        const start = text.length
+        text += node.nodeValue
+        nodes.push({ node, start, end: text.length })
+      }
+      return { nodes, text }
+    }
+
+    function locateFindOffset(nodes, position) {
+      let low = 0
+      let high = nodes.length - 1
+      let last = nodes[nodes.length - 1] || null
+      while (low <= high) {
+        const mid = (low + high) >> 1
+        const entry = nodes[mid]
+        if (position < entry.start) high = mid - 1
+        else if (position > entry.end) low = mid + 1
+        else {
+          return { node: entry.node, offset: Math.min(entry.end, position) - entry.start }
+        }
+      }
+      return last ? { node: last.node, offset: last.end - last.start } : null
+    }
+
+    function buildFindRanges(root, query, caseSensitive) {
+      if (!root || !query) return []
+      const { nodes, text } = collectFindText(root)
+      if (!text) return []
+      const haystack = caseSensitive ? text : text.toLowerCase()
+      const needle = caseSensitive ? query : query.toLowerCase()
+      const ranges = []
+      let from = 0
+      while (ranges.length < FIND_LIMIT) {
+        const at = haystack.indexOf(needle, from)
+        if (at === -1) break
+        const start = locateFindOffset(nodes, at)
+        const end = locateFindOffset(nodes, at + needle.length)
+        if (start && end) {
+          const range = document.createRange()
+          range.setStart(start.node, start.offset)
+          range.setEnd(end.node, end.offset)
+          ranges.push(range)
+        }
+        from = at + Math.max(1, needle.length)
+      }
+      return ranges
+    }
+
+    function scrollFindRange(root, range) {
+      if (!root || !range) return
+      const rect = range.getBoundingClientRect()
+      if (!rect || (rect.width === 0 && rect.height === 0)) return
+      const box = root.getBoundingClientRect()
+      if (rect.top >= box.top + 12 && rect.bottom <= box.bottom - 12) return
+      root.scrollTop += rect.top - box.top - root.clientHeight / 2 + rect.height / 2
     }
 
     function FindBar(props) {
@@ -2776,6 +2884,7 @@ window.__ModuleLoader__.load({
       const [findNonce, setFindNonce] = useState(0)
       const [findOpenNonce, setFindOpenNonce] = useState(0)
       const splitRef = useRef(null)
+      const previewScrollRef = useRef(null)
 
       useEffect(() => {
         if (!ready) return
@@ -2847,6 +2956,29 @@ window.__ModuleLoader__.load({
       )
       const activeMatch = matches.length ? Math.min(findIndex, matches.length - 1) : -1
 
+      // Paint find hits in rendered preview/read panes. The registry is
+      // global to the document, so clear it before every run and on unmount.
+      useEffect(() => {
+        const registry = window.CSS && window.CSS.highlights
+        if (!registry || typeof window.Highlight !== 'function') return undefined
+        registry.delete('idea-find')
+        registry.delete('idea-find-active')
+        const root = previewScrollRef.current
+        if (!ready || !findOpen || !findQuery || !root) return undefined
+        const ranges = buildFindRanges(root, findQuery, findCase)
+        if (!ranges.length) return undefined
+        registry.set('idea-find', new window.Highlight(...ranges))
+        const current = ranges[Math.min(Math.max(findIndex, 0), ranges.length - 1)]
+        if (current) {
+          registry.set('idea-find-active', new window.Highlight(current))
+          if (findFocus) scrollFindRange(root, current)
+        }
+        return () => {
+          registry.delete('idea-find')
+          registry.delete('idea-find-active')
+        }
+      }, [mode, ready, findOpen, findQuery, findCase, draft, findIndex, findFocus, findNonce])
+
       const closeFind = useCallback(() => {
         setFindOpen(false)
         setFindFocus(false)
@@ -2873,9 +3005,9 @@ window.__ModuleLoader__.load({
         setFindIndex(next)
         setFindFocus(true)
         setFindNonce((value) => value + 1)
-        // Search results are source offsets. Preview/read/diff have no
-        // textarea to select in, so reveal the result by switching to edit.
-        if (mode === 'preview' || mode === 'read' || mode === 'diff') setModeState('edit')
+        // Diff has no highlightable text surface; every other mode either
+        // selects in the textarea (edit/split) or paints CSS highlights.
+        if (mode === 'diff') setModeState('edit')
       }, [matches.length, activeMatch, mode])
 
       useEffect(() => {
@@ -3073,7 +3205,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'idea-split-sep' }),
                 h('div', { className: 'idea-pane' },
                   h('div', { className: 'idea-pane-bar' }, COPY.modePreview),
-                  h('div', { className: 'idea-scroll' },
+                  h('div', { className: 'idea-scroll', ref: previewScrollRef },
                     h(MarkdownBody, {
                       text: previewText || COPY.emptyFile,
                       path,
@@ -3084,7 +3216,7 @@ window.__ModuleLoader__.load({
           }
         } else {
           body = h('div', { className: 'idea-preview-body' },
-            h('div', { className: 'idea-scroll' },
+            h('div', { className: 'idea-scroll', ref: previewScrollRef },
               h(MarkdownBody, { text: draft || COPY.emptyFile, path, openFile: onOpenFile })),
           )
         }
@@ -3108,7 +3240,7 @@ window.__ModuleLoader__.load({
         )
       } else {
         body = h('div', { className: 'idea-preview-body' },
-          h(CodeReadView, { text: draft, language: kind.language, wrap }),
+          h(CodeReadView, { text: draft, language: kind.language, wrap, scrollRef: previewScrollRef }),
         )
       }
 
@@ -3187,7 +3319,7 @@ window.__ModuleLoader__.load({
 
     /** The open-file strip above the editor: activate, close, drag to reorder. */
     function FileTabs(props) {
-      const { tabs, activeId, onActivate, onClose, onMove } = props
+      const { tabs, activeId, cwd, onActivate, onClose, onMove, onNodeMenu } = props
       const dragRef = useRef(null)
       const [dragPath, setDragPath] = useState(null)
       const [overPath, setOverPath] = useState(null)
@@ -3251,8 +3383,12 @@ window.__ModuleLoader__.load({
               role: 'tab',
               className: 'idea-filetab-name',
               'aria-selected': active ? 'true' : 'false',
+              title: tab.path + '\n右键：' + COPY.revealFile,
               onClick: () => onActivate(tab.path),
               onDoubleClick: () => onActivate(tab.path, { pin: true }),
+              onContextMenu: onNodeMenu
+                ? (event) => onNodeMenu(event, absolutePath(cwd, tab.path), cwd)
+                : undefined,
             }, name),
             h('button', {
               type: 'button',
@@ -3411,6 +3547,14 @@ window.__ModuleLoader__.load({
 #idea-shell-root .idea-findcount {
   flex: 0 0 auto; min-width: 58px; text-align: center; font-size: 11px;
   opacity: .62; font-variant-numeric: tabular-nums;
+}
+::highlight(idea-find) {
+  background-color: #f3d36b;
+  color: #1f2328;
+}
+::highlight(idea-find-active) {
+  background-color: #f0a53a;
+  color: #1f2328;
 }
 #idea-shell-root .idea-findcase[data-active] {
   opacity: 1; background: color-mix(in srgb, #b0742a 20%, transparent);
@@ -4016,10 +4160,10 @@ window.__ModuleLoader__.load({
 }
 #idea-shell-root .idea-copy-toast {
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
-  z-index: 2147482600; padding: 6px 12px; border-radius: 999px;
-  background: color-mix(in srgb, currentColor 88%, transparent);
-  color: var(--dsh-surface, canvas); font-size: 12px; pointer-events: none;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, .2);
+  z-index: 2147482600; padding: 7px 12px; border-radius: 8px;
+  max-width: min(80vw, 720px); white-space: normal; text-align: center;
+  line-height: 1.45; background: #1f2328; color: #fff; font-size: 12px;
+  pointer-events: none; box-shadow: 0 6px 20px rgba(0, 0, 0, .2);
 }
 #idea-shell-root .idea-dock-body > .idea-navrail {
   flex: 0 0 auto; width: ${NAV_RAIL}px; display: flex; justify-content: center;
@@ -4857,11 +5001,11 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const dirtyRef = useRef(false)
           const [incomingPreview, setIncomingPreview] = useState(null)
           const [nodeMenu, setNodeMenu] = useState(null)
-          const [copyNotice, setCopyNotice] = useState(false)
-          const copyTimer = useRef(0)
+          const [notice, setNotice] = useState('')
+          const noticeTimer = useRef(0)
 
           useEffect(() => () => {
-            if (copyTimer.current) window.clearTimeout(copyTimer.current)
+            if (noticeTimer.current) window.clearTimeout(noticeTimer.current)
           }, [])
 
           useEffect(() => {
@@ -4890,14 +5034,20 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }
           }, [nodeMenu])
 
-          const openNodeMenu = (event, absolute) => {
+          const openNodeMenu = (event, absolute, root) => {
             event.preventDefault()
             event.stopPropagation()
-            const width = 210
-            const height = 42
+            const width = 260
+            const height = 74
             const left = Math.max(4, Math.min(event.clientX, (window.innerWidth || 1200) - width - 8))
             const top = Math.max(4, Math.min(event.clientY, (window.innerHeight || 800) - height - 8))
-            setNodeMenu({ left, top, path: absolute })
+            setNodeMenu({ left, top, path: absolute, root: root || cwd })
+          }
+
+          const showNotice = (text, duration = 1600) => {
+            setNotice(text)
+            if (noticeTimer.current) window.clearTimeout(noticeTimer.current)
+            noticeTimer.current = window.setTimeout(() => setNotice(''), duration)
           }
 
           const writeClipboard = async (text) => {
@@ -4928,11 +5078,25 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setNodeMenu(null)
             try {
               await writeClipboard(text)
-              setCopyNotice(true)
-              if (copyTimer.current) window.clearTimeout(copyTimer.current)
-              copyTimer.current = window.setTimeout(() => setCopyNotice(false), 1400)
+              showNotice(COPY.copiedPath)
             } catch (cause) {
               console.error('[idea-shell] copy absolute path failed', cause)
+            }
+          }
+
+          const revealNodePath = async () => {
+            if (!nodeMenu) return
+            const target = nodeMenu.path
+            const root = nodeMenu.root || cwd
+            setNodeMenu(null)
+            showNotice(COPY.revealingFile, 8000)
+            try {
+              await revealWorkspacePath(root, target)
+              showNotice(COPY.revealedFile, 2600)
+            } catch (cause) {
+              console.error('[idea-shell] reveal in file manager failed', cause)
+              const detail = cause instanceof Error && cause.message ? '：' + cause.message : ''
+              showNotice(COPY.revealFailed + detail, 6000)
             }
           }
 
@@ -5224,9 +5388,11 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             h(FileTabs, {
               tabs,
               activeId: selected,
+              cwd,
               onActivate: activateTab,
               onClose: closeTab,
               onMove: moveTab,
+              onNodeMenu: openNodeMenu,
             }),
             selected && sessionId && cwd
               ? h(FileWorkspace, {
@@ -5373,11 +5539,17 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 className: 'idea-node-menu-row',
                 type: 'button',
                 role: 'menuitem',
+                onClick: revealNodePath,
+              }, COPY.revealFile),
+              h('button', {
+                className: 'idea-node-menu-row',
+                type: 'button',
+                role: 'menuitem',
                 onClick: copyNodePath,
               }, COPY.copyPath))
               : null,
-            copyNotice
-              ? h('div', { className: 'idea-copy-toast', role: 'status' }, COPY.copiedPath)
+            notice
+              ? h('div', { className: 'idea-copy-toast', role: 'status' }, notice)
               : null,
             h('div', { className: 'idea-overlay' }, overlays),
           )

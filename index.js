@@ -8,6 +8,12 @@
  *
  *   POST /idea-shell/api/write   { root, path, content } -> { ok: true, value: { bytes } }
  *
+ * The preview tab also offers "open in file manager", which needs the desktop
+ * process rather than the browser sandbox:
+ *
+ *   GET  /idea-shell/api/reveal?root=...&path=... -> { ok: true, value: { revealed: true } }
+ *   POST /idea-shell/api/reveal  { root, path }   -> { ok: true, value: { revealed: true } }
+ *
  * The version-control tab also needs the real repository state, which lives
  * outside the workspace Remote:
  *
@@ -29,9 +35,17 @@
  */
 import { execFile } from 'node:child_process'
 import { promises as fsp } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep, dirname, basename } from 'node:path'
 
 const PREFIX = '/idea-shell/api'
+/** Diagnostic trail for the Explorer launch; safe to delete. */
+const REVEAL_LOG = join(process.env.USERPROFILE || homedir(), '.dsh', 'idea-shell-reveal.log')
+
+function revealLog(entry) {
+  const line = JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n'
+  fsp.appendFile(REVEAL_LOG, line).catch(() => {})
+}
 /** Upper bound for one save body: the editor never sends more than this. */
 const MAX_BODY_BYTES = 12 * 1024 * 1024
 
@@ -81,6 +95,94 @@ function runGit(root, args) {
         return
       }
       resolvePromise(stdout)
+    })
+  })
+}
+
+/**
+ * Ask the desktop file manager to select one path.
+ *
+ * `explorer.exe` exits 1 even on success, so only a missing executable is a
+ * hard failure on Windows. macOS and Linux are best-effort fallbacks for a
+ * non-Windows Host; the UI only exposes this action on the desktop shell.
+ * @param target - absolute file or directory path inside the workspace.
+ */
+async function revealInFileManager(target) {
+  const windows = process.platform === 'win32'
+  if (windows) {
+    // Do NOT launch explorer.exe directly. On a desktop with an existing
+    // shell, that child often exits 1 without creating a window. Drive the
+    // shell's own COM automation instead: Explore(folder) opens the folder,
+    // then InvokeVerb('select') highlights the requested file.
+    const info = await fsp.stat(target)
+    const folder = info.isDirectory() ? target : dirname(target)
+    const leaf = info.isDirectory() ? '' : basename(target)
+    const quote = (value) => `'${value.replace(/'/g, "''")}'`
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+    const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const lines = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -Namespace IdeaReveal -Name Native -MemberDefinition @\'',
+      '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+      '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+      '[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint flags);',
+      "'@",
+      `$folder = ${quote(folder)}`,
+      '$shell = New-Object -ComObject Shell.Application',
+      "$uri = ([uri]$folder).AbsoluteUri.TrimEnd('/')",
+      // Reuse an existing window for this folder. Explore() creates a new
+      // window on every call, which is why repeated clicks looked like
+      // "nothing happened": the windows were stacked behind DSH.
+      '$window = $shell.Windows() | Where-Object { $_.LocationURL.TrimEnd(\'/\') -ieq $uri } | Select-Object -First 1',
+      'if ($null -eq $window) {',
+      '  $shell.Explore($folder)',
+      '  Start-Sleep -Milliseconds 900',
+      '  $window = $shell.Windows() | Where-Object { $_.LocationURL.TrimEnd(\'/\') -ieq $uri } | Select-Object -First 1',
+      '}',
+      'if ($null -ne $window) {',
+      '  $hwnd = [IntPtr]$window.HWND',
+      // The helper PowerShell runs with -WindowStyle Hidden. Windows applies
+      // that SW_HIDE to the first ShowWindow call made in the process, so a
+      // single ShowWindow(5) hides the Explorer window instead of showing it.
+      // Issue it twice: the second call honors the requested command.
+      '  [void][IdeaReveal.Native]::ShowWindow($hwnd, 9)',
+      '  [void][IdeaReveal.Native]::ShowWindow($hwnd, 5)',
+      '  [void][IdeaReveal.Native]::SetWindowPos($hwnd, [IntPtr]0, 0, 0, 0, 0, 0x43)',
+      '  [void][IdeaReveal.Native]::SetForegroundWindow($hwnd)',
+      '}',
+    ]
+    const script = lines.join('\n')
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    revealLog({ event: 'spawn', strategy: 'shell-com-explore', folder, leaf, target })
+    await new Promise((resolvePromise, rejectPromise) => {
+      execFile(powershell, [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+        '-EncodedCommand', encoded,
+      ], { windowsHide: true, timeout: 15000 }, (error) => {
+        revealLog({
+          event: 'child-exit',
+          code: error?.code ?? null,
+          message: error?.message ?? null,
+        })
+        if (error) rejectPromise(error)
+        else resolvePromise()
+      })
+    })
+    return
+  }
+
+  const command = process.platform === 'darwin' ? 'open' : 'xdg-open'
+  const args = process.platform === 'darwin' ? ['-R', target] : [dirname(target)]
+  revealLog({ event: 'spawn', strategy: 'direct', command, args })
+  await new Promise((resolvePromise, rejectPromise) => {
+    execFile(command, args, { windowsHide: true }, (error) => {
+      revealLog({
+        event: 'child-exit',
+        code: error?.code ?? null,
+        message: error?.message ?? null,
+      })
+      if (error) rejectPromise(error)
+      else resolvePromise()
     })
   })
 }
@@ -706,6 +808,68 @@ export function apply(ctx) {
             value = { ...gitFailure(cause), rel: null, hunks: [], added: 0, removed: 0, empty: false }
           }
           writeJson(res, 200, { ok: true, value })
+          return
+        }
+        if (method === 'reveal') {
+          // GET is deliberate: the desktop shell can load the GUI from a
+          // non-HTTP origin, where a cross-origin POST is rejected by the
+          // Host's request guard. The existing read routes use GET and work
+          // from that shell. POST stays supported for older clients.
+          if (req.method !== 'GET' && req.method !== 'POST') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          let root = ''
+          let path = ''
+          if (req.method === 'GET') {
+            const url = new URL(req.url ?? '/', 'http://dsh.internal')
+            root = url.searchParams.get('root') ?? ''
+            path = url.searchParams.get('path') ?? ''
+          } else {
+            let payload
+            try {
+              payload = JSON.parse(await readBody(req))
+            } catch (cause) {
+              failure(res, 400, 'bad-request', cause instanceof Error ? cause.message : 'invalid body')
+              return
+            }
+            root = typeof payload?.root === 'string' ? payload.root : ''
+            path = typeof payload?.path === 'string' ? payload.path : ''
+          }
+          if (root === '' || path === '') {
+            failure(res, 400, 'bad-request', 'root and path are required')
+            return
+          }
+          const rootPath = resolve(root)
+          const target = resolve(rootPath, path)
+          revealLog({ event: 'request', method: req.method, root, path, rootPath, target })
+          if (!inside(rootPath, target) || target === rootPath) {
+            revealLog({ event: 'reject', reason: 'outside-workspace', rootPath, target })
+            failure(res, 403, 'outside-workspace', 'refusing to reveal outside the workspace')
+            return
+          }
+          let info
+          try {
+            info = await fsp.stat(target)
+          } catch (cause) {
+            revealLog({ event: 'reject', reason: 'not-found', target, message: cause instanceof Error ? cause.message : String(cause) })
+            failure(res, 404, 'not-found', cause instanceof Error ? cause.message : 'path not found')
+            return
+          }
+          if (!info.isFile() && !info.isDirectory()) {
+            revealLog({ event: 'reject', reason: 'not-file-or-dir', target })
+            failure(res, 400, 'bad-request', 'path is not a file or directory')
+            return
+          }
+          try {
+            await revealInFileManager(target)
+            revealLog({ event: 'ok', target })
+          } catch (cause) {
+            revealLog({ event: 'failed', target, message: cause instanceof Error ? cause.message : String(cause) })
+            failure(res, 500, 'reveal-failed', cause instanceof Error ? cause.message : String(cause))
+            return
+          }
+          writeJson(res, 200, { ok: true, value: { revealed: true } })
           return
         }
         if (method !== 'write') {

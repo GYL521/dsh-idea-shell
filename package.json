@@ -1,6 +1,6 @@
 {
   "name": "dsh-idea-shell",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "type": "module",
   "description": "IDEA-style three-pane shell for the DeepSeek Harness web UI: workspace tree, editable file/Markdown editor, conversation dock, Git status/history, in-editor search, and an optional credential-free Bing + Bilibili search provider.",
   "license": "MIT",
