@@ -111,6 +111,8 @@ window.__ModuleLoader__.load({
       retry: '重试',
       copied: '已复制',
       copy: '复制代码',
+      copyPath: '复制绝对路径',
+      copiedPath: '已复制绝对路径',
       chars: '字符',
       line: '行',
       col: '列',
@@ -1123,6 +1125,18 @@ window.__ModuleLoader__.load({
       return parent === ROOT ? name : parent + '/' + name
     }
 
+    /** Joins the session workspace directory and a tree-relative path. */
+    function absolutePath(cwd, path) {
+      const relative = String(path || '').replace(/^\/+/, '')
+      const rawBase = String(cwd || '').replace(/[\\/]+$/, '')
+      if (!rawBase) return relative
+      const windows = /^[A-Za-z]:[\\/]/.test(rawBase) || rawBase.includes('\\')
+      const base = windows ? rawBase.replace(/\//g, '\\') : rawBase
+      if (!relative) return base
+      const separator = windows ? '\\' : '/'
+      return base + separator + relative.split('/').join(separator)
+    }
+
     const ICONS = {
       menu: 'M4 6h16M4 12h16M4 18h16',
       close: 'M6 6l12 12M18 6L6 18',
@@ -1175,7 +1189,7 @@ window.__ModuleLoader__.load({
     }
 
     function TreeNode(props) {
-      const { store, sessionId, entry, path, depth, selected, onOpen } = props
+      const { store, sessionId, cwd, entry, path, depth, selected, onOpen, onNodeMenu } = props
       const isDir = entry.type === 'directory'
       const [open, setOpen] = useState(false)
       const indent = 8 + depth * 12
@@ -1198,6 +1212,9 @@ window.__ModuleLoader__.load({
           title: path,
           onClick,
           onDoubleClick,
+          onContextMenu: onNodeMenu
+            ? (event) => onNodeMenu(event, absolutePath(cwd, path))
+            : undefined,
         },
           h('span', { className: 'idea-caret', 'data-open': isDir && open ? '' : undefined },
             isDir ? '▶' : ''),
@@ -1209,14 +1226,14 @@ window.__ModuleLoader__.load({
         ),
         isDir && open
           ? h(TreeList, {
-            store, sessionId, path, depth: depth + 1, selected, onOpen,
+            store, sessionId, cwd, path, depth: depth + 1, selected, onOpen, onNodeMenu,
           })
           : null,
       )
     }
 
     function TreeList(props) {
-      const { store, sessionId, path, depth, selected, onOpen } = props
+      const { store, sessionId, cwd, path, depth, selected, onOpen, onNodeMenu } = props
       const record = useTreeRecord(store, sessionId, path)
       if (record.status === 'loading' && record.entries.length === 0) {
         return h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.loading)
@@ -1232,11 +1249,13 @@ window.__ModuleLoader__.load({
           key: String(entry.name),
           store,
           sessionId,
+          cwd,
           entry,
           path: childPath(path, String(entry.name)),
           depth,
           selected,
           onOpen,
+          onNodeMenu,
         })),
         record.truncated
           ? h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.truncated)
@@ -3981,6 +4000,27 @@ window.__ModuleLoader__.load({
 #idea-shell-root .idea-more-plus { width: 12px; text-align: center; opacity: .6; }
 #idea-shell-root .idea-more-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #idea-shell-root .idea-more-empty { padding: 6px 8px; font-size: 12px; opacity: .55; }
+#idea-shell-root .idea-node-menu {
+  position: fixed; z-index: 2147482600; min-width: 190px; padding: 4px;
+  border-radius: 8px; background: var(--dsh-surface, canvas); color: inherit;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .22);
+}
+#idea-shell-root .idea-node-menu-row {
+  display: flex; align-items: center; width: 100%; padding: 6px 9px;
+  border: 0; border-radius: 5px; background: transparent; color: inherit;
+  font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; opacity: .92;
+}
+#idea-shell-root .idea-node-menu-row:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent); opacity: 1;
+}
+#idea-shell-root .idea-copy-toast {
+  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+  z-index: 2147482600; padding: 6px 12px; border-radius: 999px;
+  background: color-mix(in srgb, currentColor 88%, transparent);
+  color: var(--dsh-surface, canvas); font-size: 12px; pointer-events: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .2);
+}
 #idea-shell-root .idea-dock-body > .idea-navrail {
   flex: 0 0 auto; width: ${NAV_RAIL}px; display: flex; justify-content: center;
   padding-top: 4px; border-right: 1px solid color-mix(in srgb, currentColor 12%, transparent);
@@ -4816,6 +4856,85 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const [commitView, setCommitView] = useState(null)
           const dirtyRef = useRef(false)
           const [incomingPreview, setIncomingPreview] = useState(null)
+          const [nodeMenu, setNodeMenu] = useState(null)
+          const [copyNotice, setCopyNotice] = useState(false)
+          const copyTimer = useRef(0)
+
+          useEffect(() => () => {
+            if (copyTimer.current) window.clearTimeout(copyTimer.current)
+          }, [])
+
+          useEffect(() => {
+            if (!nodeMenu) return undefined
+            const close = () => setNodeMenu(null)
+            const onKey = (event) => {
+              if (event.key === 'Escape') {
+                event.stopPropagation()
+                close()
+              }
+            }
+            const onDown = (event) => {
+              const target = event.target
+              if (target instanceof Element && target.closest('[data-idea-node-menu]') !== null) return
+              close()
+            }
+            document.addEventListener('keydown', onKey, true)
+            document.addEventListener('mousedown', onDown, true)
+            window.addEventListener('blur', close)
+            window.addEventListener('resize', close)
+            return () => {
+              document.removeEventListener('keydown', onKey, true)
+              document.removeEventListener('mousedown', onDown, true)
+              window.removeEventListener('blur', close)
+              window.removeEventListener('resize', close)
+            }
+          }, [nodeMenu])
+
+          const openNodeMenu = (event, absolute) => {
+            event.preventDefault()
+            event.stopPropagation()
+            const width = 210
+            const height = 42
+            const left = Math.max(4, Math.min(event.clientX, (window.innerWidth || 1200) - width - 8))
+            const top = Math.max(4, Math.min(event.clientY, (window.innerHeight || 800) - height - 8))
+            setNodeMenu({ left, top, path: absolute })
+          }
+
+          const writeClipboard = async (text) => {
+            try {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text)
+                return
+              }
+            } catch (cause) {
+              console.warn('[idea-shell] clipboard API failed, using fallback', cause)
+            }
+            const area = document.createElement('textarea')
+            area.value = text
+            area.style.position = 'fixed'
+            area.style.opacity = '0'
+            document.body.appendChild(area)
+            try {
+              area.select()
+              if (!document.execCommand('copy')) throw new Error('execCommand(copy) returned false')
+            } finally {
+              area.remove()
+            }
+          }
+
+          const copyNodePath = async () => {
+            if (!nodeMenu) return
+            const text = nodeMenu.path
+            setNodeMenu(null)
+            try {
+              await writeClipboard(text)
+              setCopyNotice(true)
+              if (copyTimer.current) window.clearTimeout(copyTimer.current)
+              copyTimer.current = window.setTimeout(() => setCopyNotice(false), 1400)
+            } catch (cause) {
+              console.error('[idea-shell] copy absolute path failed', cause)
+            }
+          }
 
           // A file link clicked in the conversation is offered by the
           // sidebarRight interception above; show it in the center workspace.
@@ -5087,10 +5206,12 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                     h(TreeList, {
                       store: tree,
                       sessionId,
+                      cwd,
                       path: ROOT,
                       depth: 0,
                       selected,
                       onOpen: openFile,
+                      onNodeMenu: openNodeMenu,
                     }),
                   ),
           )
@@ -5241,6 +5362,23 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             bottomSeat ? h('div', { className: 'idea-bottom-seat' }, bottomSeat) : null,
             h('div', { className: 'idea-drag-v', onPointerDown: dockHandle }),
             dockPane,
+            nodeMenu
+              ? h('div', {
+                className: 'idea-node-menu',
+                'data-idea-node-menu': '',
+                role: 'menu',
+                style: { left: nodeMenu.left, top: nodeMenu.top },
+              },
+              h('button', {
+                className: 'idea-node-menu-row',
+                type: 'button',
+                role: 'menuitem',
+                onClick: copyNodePath,
+              }, COPY.copyPath))
+              : null,
+            copyNotice
+              ? h('div', { className: 'idea-copy-toast', role: 'status' }, COPY.copiedPath)
+              : null,
             h('div', { className: 'idea-overlay' }, overlays),
           )
         }
