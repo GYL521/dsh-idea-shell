@@ -25,6 +25,10 @@
  *   GET /idea-shell/api/diff?root=<workspace>&path=<workspace file>
  *     -> { ok: true, value: FileDiff }
  *
+ * The Host also enforces the speed-first reasoning standard: every live Agent
+ * is locked to reasoning effort `low` without changing its provider/model.
+ * This behavior is implemented in this package so it travels with the plugin.
+ *
  * FileDiff is the parsed unified diff (hunks with old/new line numbers, so the
  * client can send the caret to the changed line) plus the porcelain state, an
  * untracked flag and a binary flag.
@@ -37,6 +41,7 @@ import { execFile } from 'node:child_process'
 import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep, dirname, basename } from 'node:path'
+import { installSpeedFirstPolicy } from './speed-policy.js'
 
 const PREFIX = '/idea-shell/api'
 /** Diagnostic trail for the Explorer launch; safe to delete. */
@@ -642,6 +647,8 @@ function gitFailure(cause) {
 }
 
 export function apply(ctx) {
+  installSpeedFirstPolicy(ctx)
+
   let requestRejection
   ctx.inject(['connection'], (connectionCtx) => {
     const connection = connectionCtx.connection

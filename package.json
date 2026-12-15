@@ -1,8 +1,8 @@
 {
   "name": "dsh-idea-shell",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "type": "module",
-  "description": "IDEA-style three-pane shell for the DeepSeek Harness web UI: workspace tree, editable file/Markdown editor, native workspace browser and conversation in a right column, Git status/history, in-editor search, and an optional credential-free Bing + Bilibili search provider.",
+  "description": "IDEA-style three-pane shell for the DeepSeek Harness web UI: workspace tree, editable file/Markdown editor, native workspace browser and conversation in a right column, Git status/history, in-editor search, an optional credential-free Bing + Bilibili search provider, and a Host-enforced low reasoning speed policy.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -35,6 +35,7 @@
   },
   "files": [
     "index.js",
+    "speed-policy.js",
     "client.js",
     "cordis.patch.yml",
     "search.js",

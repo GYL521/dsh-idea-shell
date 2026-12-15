@@ -80,7 +80,8 @@ old, and to carry the `dsh-plugin` topic.
 ## Notes
 
 - This folder is a copy. After changing the live plugin, re-sync `client.js`,
-  `index.js`, `cordis.patch.yml`, `locale/`, and the icon before the next publish.
+  `index.js`, `speed-policy.js`, `cordis.patch.yml`, `package.json`, `README.md`,
+  `locale/`, and the icon before the next publish.
 - The plugin disables `ui-layout` and replaces the shell. Say so in the PR body
   and README so reviewers understand it is a full-shell plugin.
 - npm publishing is not required for listing; the catalog can install directly
