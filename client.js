@@ -47,6 +47,7 @@ window.__ModuleLoader__.load({
     const FONT_KEY = 'dsh.idea-shell.fontSize.v1'
     const WRAP_KEY = 'dsh.idea-shell.wrap.v1'
     const MD_MODE_KEY = 'dsh.idea-shell.mdMode.v1'
+    const TOC_KEY = 'dsh.idea-shell.toc.v1'
     const CODE_MODE_KEY = 'dsh.idea-shell.codeMode.v1'
     const EXPLORER_VIEW_KEY = 'dsh.idea-shell.explorerView.v1'
     const TAB_CLOSED_KEY = 'dsh.idea-shell.tabsClosed.v1'
@@ -107,6 +108,9 @@ window.__ModuleLoader__.load({
       fontReset: '恢复为对话字号',
       wrapOn: '自动换行：开',
       wrapOff: '自动换行：关',
+      toc: '目录',
+      tocShow: '显示目录',
+      tocHide: '隐藏目录',
       readonlyLarge: '文件超出编辑上限，仅以只读方式分页预览',
       discard: '有未保存的修改，确定放弃吗？',
       modePreview: '预览',
@@ -509,6 +513,20 @@ window.__ModuleLoader__.load({
         .slice(0, 64) || 'section'
     }
 
+    function markdownHeadingText(source) {
+      return String(source ?? '')
+        .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/`+([^`]*)`+/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/__([^_]+)__/g, '$1')
+        .replace(/~~([^~]+)~~/g, '$1')
+        .replace(/\*([^*\n]+)\*/g, '$1')
+        .replace(/_([^_\n]+)_/g, '$1')
+        .replace(/<[^>]+>/g, '')
+        .trim() || String(source ?? '')
+    }
+
     function listMatch(line) {
       const match = /^(\s*)([-*+]|\d{1,4}[.)])\s+(.*)$/.exec(line)
       if (!match) return null
@@ -728,6 +746,7 @@ window.__ModuleLoader__.load({
         if (heading) {
           const level = heading[1].length
           const id = ctx.slug(heading[2])
+          ctx.headings.push({ id, level, text: markdownHeadingText(heading[2]) })
           out.push(h('h' + level, { key: 'b' + out.length, id }, renderInline(heading[2], ctx, 'b' + out.length)))
           index += 1
           continue
@@ -866,6 +885,7 @@ window.__ModuleLoader__.load({
       const ctx = {
         path,
         openFile: typeof openFile === 'function' ? openFile : () => {},
+        headings: [],
         slug(source) {
           const base = slugify(source)
           const seen = (slugs.get(base) || 0) + 1
@@ -888,12 +908,111 @@ window.__ModuleLoader__.load({
           index = end + 1
         }
       }
-      return out.concat(renderMarkdownBlocks(lines.slice(index), ctx))
+      return { nodes: out.concat(renderMarkdownBlocks(lines.slice(index), ctx)), headings: ctx.headings }
     }
 
-    function MarkdownBody({ text, path, openFile }) {
-      const nodes = useMemo(() => renderMarkdown(text, path, openFile), [text, path, openFile])
-      return h('article', { className: 'idea-doc' }, nodes)
+    function MarkdownPreview({ nodes, headings, scrollRef, tocOpen, onCollapseToc }) {
+      const [activeId, setActiveId] = useState(() => headings[0]?.id ?? null)
+      const tocListRef = useRef(null)
+      const headingIds = useMemo(() => headings.map((heading) => heading.id), [headings])
+      const minLevel = useMemo(
+        () => headings.reduce((lowest, heading) => Math.min(lowest, heading.level), 7),
+        [headings],
+      )
+      const findHeading = useCallback((id) => {
+        const root = scrollRef.current
+        if (!root) return null
+        const selector = window.CSS && typeof window.CSS.escape === 'function'
+          ? '#' + window.CSS.escape(id)
+          : '[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'
+        return root.querySelector(selector)
+      }, [scrollRef])
+
+      useEffect(() => {
+        if (!tocOpen || headingIds.length === 0) return undefined
+        const root = scrollRef.current
+        if (!root) return undefined
+        let frame = 0
+        const update = () => {
+          frame = 0
+          const max = root.scrollHeight - root.clientHeight
+          let current = headingIds[0]
+          if (max > 0 && root.scrollTop >= max - 2) {
+            current = headingIds[headingIds.length - 1]
+          } else {
+            const cutoff = root.getBoundingClientRect().top + 28
+            for (const id of headingIds) {
+              const element = findHeading(id)
+              if (!element) continue
+              if (element.getBoundingClientRect().top <= cutoff) current = id
+              else break
+            }
+          }
+          setActiveId((value) => (value === current ? value : current))
+        }
+        const schedule = () => {
+          if (frame) return
+          frame = window.requestAnimationFrame(update)
+        }
+        update()
+        root.addEventListener('scroll', schedule, { passive: true })
+        return () => {
+          root.removeEventListener('scroll', schedule)
+          if (frame) window.cancelAnimationFrame(frame)
+        }
+      }, [tocOpen, headingIds, findHeading, scrollRef])
+
+      useEffect(() => {
+        if (!tocOpen || !activeId) return
+        const list = tocListRef.current
+        if (!list) return
+        const row = list.querySelector('[data-active]')
+        if (!row) return
+        const listRect = list.getBoundingClientRect()
+        const rowRect = row.getBoundingClientRect()
+        if (rowRect.top < listRect.top) list.scrollTop -= listRect.top - rowRect.top
+        else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom
+      }, [activeId, tocOpen])
+
+      const jumpTo = useCallback((id) => {
+        const root = scrollRef.current
+        const target = findHeading(id)
+        if (!root || !target) return
+        const top = root.scrollTop + target.getBoundingClientRect().top - root.getBoundingClientRect().top - 12
+        root.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+        setActiveId(id)
+      }, [findHeading, scrollRef])
+
+      return h('div', { className: 'idea-md-layout' },
+        tocOpen && headings.length > 0 ? h('nav', { className: 'idea-md-toc', 'aria-label': COPY.toc },
+          h('div', { className: 'idea-md-toc-head' },
+            h('span', null, COPY.toc),
+            h('button', {
+              type: 'button',
+              className: 'idea-md-toc-close',
+              title: COPY.tocHide,
+              'aria-label': COPY.tocHide,
+              onClick: onCollapseToc,
+            }, h(Icon, { name: 'close', size: 12 })),
+          ),
+          h('div', { className: 'idea-md-toc-list', ref: tocListRef },
+            headings.map((heading) => h('button', {
+              key: heading.id,
+              type: 'button',
+              className: 'idea-md-toc-row',
+              title: heading.text,
+              'data-active': activeId === heading.id ? '' : undefined,
+              'aria-current': activeId === heading.id ? 'location' : undefined,
+              style: { paddingLeft: 9 + Math.max(0, heading.level - minLevel) * 12 },
+              onClick: () => jumpTo(heading.id),
+            }, heading.text)),
+          ),
+        ) : null,
+        h('div', { className: 'idea-md-main' },
+          h('div', { className: 'idea-scroll', ref: scrollRef },
+            h('article', { className: 'idea-doc' }, nodes)),
+        ),
+      )
     }
 
     function normalizeLanguage(value) {
@@ -1290,6 +1409,7 @@ window.__ModuleLoader__.load({
       panelRight: 'M4 4h16v16H4zM15 4v16',
       expandChat: 'M4 4h16v16H4zM9 4v16M18 12h-6M15 9l-3 3 3 3',
       wrap: 'M4 6h16M4 12h9a3 3 0 1 1 0 6H8M4 18h2',
+      toc: 'M4 6h2M4 12h2M4 18h2M9 6h11M9 12h9M9 18h6',
       file: 'M6 2h8l4 4v16H6zM14 2v5h5',
       folder: 'M3 6h6l2 2h10v11H3z',
       chevron: 'M9 6l6 6-6 6',
@@ -3050,6 +3170,27 @@ window.__ModuleLoader__.load({
       const [findOpenNonce, setFindOpenNonce] = useState(0)
       const splitRef = useRef(null)
       const previewScrollRef = useRef(null)
+      const [tocOpen, setTocOpen] = useState(() => {
+        try {
+          return window.localStorage.getItem(TOC_KEY) !== '0'
+        } catch {
+          return true
+        }
+      })
+      const changeTocOpen = useCallback((next) => {
+        setTocOpen(next)
+        try {
+          window.localStorage.setItem(TOC_KEY, next ? '1' : '0')
+        } catch {
+          // Storage can be unavailable; the toggle still works for this file.
+        }
+      }, [])
+
+      const markdownPreview = useMemo(() => {
+        if (!kind.markdown || !ready || inCommit || (mode !== 'preview' && mode !== 'split')) return null
+        const text = (mode === 'split' ? deferredDraft : draft) || COPY.emptyFile
+        return renderMarkdown(text, path, onOpenFile)
+      }, [kind.markdown, ready, inCommit, mode, deferredDraft, draft, path, onOpenFile])
 
       useEffect(() => {
         if (!ready) return
@@ -3348,7 +3489,6 @@ window.__ModuleLoader__.load({
         )
       } else if (kind.markdown) {
         const isSplit = mode === 'split'
-        const previewText = isSplit ? deferredDraft : draft
         if (mode === 'edit' || mode === 'split') {
           const editor = h(Editor, {
             value: draft,
@@ -3376,19 +3516,25 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'idea-split-sep' }),
                 h('div', { className: 'idea-pane' },
                   h('div', { className: 'idea-pane-bar' }, COPY.modePreview),
-                  h('div', { className: 'idea-scroll', ref: previewScrollRef },
-                    h(MarkdownBody, {
-                      text: previewText || COPY.emptyFile,
-                      path,
-                      openFile: onOpenFile,
-                    }))),
+                  h(MarkdownPreview, {
+                    nodes: markdownPreview.nodes,
+                    headings: markdownPreview.headings,
+                    scrollRef: previewScrollRef,
+                    tocOpen,
+                    onCollapseToc: () => changeTocOpen(false),
+                  })),
               ),
             )
           }
         } else {
           body = h('div', { className: 'idea-preview-body' },
-            h('div', { className: 'idea-scroll', ref: previewScrollRef },
-              h(MarkdownBody, { text: draft || COPY.emptyFile, path, openFile: onOpenFile })),
+            h(MarkdownPreview, {
+              nodes: markdownPreview.nodes,
+              headings: markdownPreview.headings,
+              scrollRef: previewScrollRef,
+              tocOpen,
+              onCollapseToc: () => changeTocOpen(false),
+            }),
           )
         }
       } else if (mode === 'edit') {
@@ -3441,6 +3587,12 @@ window.__ModuleLoader__.load({
             (inCommit ? (commit.shortHash || String(commit.rev).slice(0, 7)) + ' · ' : '') + (dir || name)),
           h('span', { className: 'idea-spacer' }),
           ready && !inCommit ? h(ModeTabs, { options: modeOptions, value: mode, onChange: setMode }) : null,
+          markdownPreview && markdownPreview.headings.length > 0
+            ? iconButton('toc', tocOpen ? COPY.tocHide : COPY.tocShow, () => changeTocOpen(!tocOpen), {
+              'data-active': tocOpen ? '' : undefined,
+              'aria-expanded': tocOpen ? 'true' : 'false',
+            })
+            : null,
           !inCommit && ready ? iconButton('wrap', wrap ? COPY.wrapOn : COPY.wrapOff, () => onWrapChange(!wrap), {
             'data-active': wrap ? '' : undefined,
           }) : null,
@@ -4273,6 +4425,66 @@ window.__ModuleLoader__.load({
   background: color-mix(in srgb, currentColor 4%, transparent);
   border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
   white-space: pre-wrap;
+}
+/* markdown table of contents */
+#idea-shell-root .idea-md-layout {
+  position: relative; flex: 1 1 auto; min-height: 0; min-width: 0; display: flex;
+  container-type: inline-size;
+}
+#idea-shell-root .idea-md-main {
+  flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+}
+#idea-shell-root .idea-md-toc {
+  flex: 0 0 clamp(150px, 24%, 220px); min-width: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  border-right: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  background: color-mix(in srgb, currentColor 2%, transparent);
+}
+#idea-shell-root .idea-md-toc-head {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  height: 34px; padding: 0 6px 0 13px;
+  font-size: 10.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+  color: color-mix(in srgb, currentColor 46%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, currentColor 7%, transparent);
+  user-select: none;
+}
+#idea-shell-root .idea-md-toc-close {
+  appearance: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: inherit; cursor: pointer; opacity: .65;
+}
+#idea-shell-root .idea-md-toc-close:hover {
+  background: color-mix(in srgb, currentColor 9%, transparent); opacity: 1;
+}
+#idea-shell-root .idea-md-toc-list {
+  flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  padding: 6px 6px 24px;
+}
+#idea-shell-root .idea-md-toc-row {
+  display: block; width: 100%; padding: 4px 8px; border: 0; border-radius: 5px;
+  background: transparent; color: color-mix(in srgb, currentColor 72%, transparent);
+  font: inherit; font-size: 12px; line-height: 1.45; text-align: left; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#idea-shell-root .idea-md-toc-row:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent); color: inherit;
+}
+#idea-shell-root .idea-md-toc-row[data-active] {
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #b0742a) 14%, transparent);
+  color: var(--dsw-alias-brand-primary, #b0742a); font-weight: 600;
+}
+#idea-shell-root .idea-md-toc-close:focus-visible,
+#idea-shell-root .idea-md-toc-row:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #b0742a); outline-offset: -2px;
+}
+@container (max-width: 480px) {
+  #idea-shell-root .idea-md-toc {
+    position: absolute; inset: 0 auto 0 0; z-index: 5;
+    width: min(200px, 72%); flex: 0 0 auto;
+    background: var(--dsw-alias-bg-layer-1, Canvas);
+    box-shadow: 4px 0 18px color-mix(in srgb, currentColor 12%, transparent);
+  }
+  #idea-shell-root .idea-doc { padding-left: 24px; padding-right: 24px; }
 }
 /* markdown fenced code */
 #idea-shell-root .idea-md-codeblock { margin: 1em 0; }
