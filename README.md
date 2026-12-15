@@ -1,15 +1,17 @@
 # dsh-idea-shell
 
-给 DeepSeek Harness Web UI 用的 **IDEA 风格三栏工作台**：左侧工作区文件树，中间是可查看/可编辑的文件区，对话固定在底部。
+给 DeepSeek Harness Web UI 用的 **IDEA 风格三栏工作台**：左侧工作区文件树，中间是可查看/可编辑的文件区，右侧是工作区浏览器和会话栏。
 
-> An IDEA-style three-pane shell for the DeepSeek Harness web UI: workspace tree on the left, an editable file/Markdown editor in the center, and the conversation docked along the bottom.
+> An IDEA-style three-pane shell for the DeepSeek Harness web UI: workspace tree on the left, an editable file/Markdown editor in the center, and the workspace browser plus conversation in a right column.
 
 ## 功能
 
 - **中间文件区**：语法高亮只读视图 + 纯文本编辑；行号、Tab/Shift-Tab 缩进、列表回车续行、`Ctrl+S` 保存。
+- **资源管理器自动定位**：中间文件区当前文件变化时，自动展开父目录、滚动并高亮；资源管理器收起时保持收起，重新展开后再定位；手动折叠的目录在当前文件未变化时保持折叠。打开文件时若左侧处于「版本控制 / Git 历史」，会自动切回「文件」。
 - **Markdown**：预览 / 编辑 / 分栏三种模式；标题、表格、任务列表、引用、围栏代码、相对链接、图片语法等自包含渲染，不依赖外部 Markdown 库。
 - **字号跟随对话**：文件区文字使用 `--dsh-content-font-size`，和聊天正文一致；可再整体微调。
-- **会话标签**：对话栏顶部列出最近会话，点击直接切换。
+- **右侧工作区**：复用 DSH 原生工作区浏览器，默认展开，可收起，也可拖拽调整高度。
+- **会话栏**：右侧会话标签列出所有已打开会话，点击直接切换；标签条末尾提供「+」新建会话，会话栏可收起到右侧窄条。
 - **版本控制页**：资源管理器内的 Git 状态（分支、ahead/behind、暂存/更改/未跟踪/冲突），12 秒轮询刷新。
 - **复制绝对路径**：在资源管理器的文件或目录上右键，选择「复制绝对路径」，直接得到系统绝对路径。
 - **打开所在目录**：在预览区的文件标签上右键，选择「文件资源管理器打开」，直接打开该文件所在的 Windows 目录。
@@ -20,58 +22,40 @@
 
 ## 兼容性（重要）
 
-- 需要 **DSH >= 0.2.2-rc.5**（在 DSH Desktop 0.2.2-rc.5 上开发与测试）。
+- 支持 DSH `^0.2.2-rc.5` 与 `^0.3.0-rc.2`。
 - 本插件占用 `root` 槽位，**会替换默认布局**，因此安装包自带的补丁会禁用内置的 `ui-layout`。不要同时启用其它占用 `root`/整壳替换的布局插件。
-- 与 `dsh-better-sidebar` 这类会改写侧边栏/布局的插件已在本项目 profile 中同时启用验证。三个配套包作为本包的依赖安装，并由本包的补丁启用；要让它们在插件页各自成为一个可开关的条目，请按下面「四件套都出现在插件页」的命令安装。
-- 文本文件上限约 200 万字符 / 60 页；图片、PDF、Office 文件仍交给 DSH 自带的右侧预览。
+- 本包**不再捆绑** `dshmarket`、`dsh-better-sidebar` 和 `billion-context`。这些包的依赖与补丁会随 DSH 大版本变化（例如旧版 `dshmarket@1.85.1` 不支持 DSH 0.3.0），因此改为由用户按当前 DSH 版本单独安装。只安装本插件也能独立工作。
+- 只改侧边栏的插件（如 `dsh-better-sidebar`）可以与本插件同时使用，但请安装与当前 DSH 兼容的版本；任何其它占用 `root` 的整壳布局插件都不要同时启用。
+- 文本文件上限约 200 万字符 / 60 页；图片、PDF、Office 文件仍交给 DSH 自带预览，但改为覆盖在中间文件区，不再占用单独的第四栏。
 
-## 安装（四件套都出现在插件页）
-
-> **只填一个 GitHub 地址不够。** DSH 的插件页只列出 profile 的**直接 bundle**；本包的三个配套插件是它的 npm 依赖，单 URL 安装会把它们装进 `node_modules` 并在 patch 中挂载，但不会出现在「已安装插件」列表里。要让四个都作为独立插件出现，必须把四个包名作为同一条 `add` 的参数。
-
-在已有 web 应用的 profile（Desktop 默认就是这样）中执行一条命令：
-
-```sh
-dsh plugin --profile <你的 profile> add \
-  https://github.com/GYL521/dsh-idea-shell \
-  billion-context@0.1.218 \
-  dsh-better-sidebar@0.33.0 \
-  dshmarket@1.85.1
-```
-
-四个包会作为 profile 的直接依赖写入 `dsh.profile.bundles`，插件页显示为：
-
-- `dsh-idea-shell`
-- `Better Sidebar`
-- `billion-context`
-- `插件市场`
+## 安装
 
 > 全新 CLI profile 还需要 `@deepseek-ai/dsh-web-app` 才有 Web UI；DSH Desktop 的 profile 已自带，无需额外安装。
 
-已在 DSH 0.2.2-rc.5 上验证：四个条目同时出现，且无 `entries did not activate` / preset pending 警告。
-
-如果只执行单 URL：
+已有 web 应用的 profile（Desktop 默认就是这样）中执行：
 
 ```sh
 dsh plugin --profile <你的 profile> add https://github.com/GYL521/dsh-idea-shell
 ```
 
-三个配套包仍会被安装并在本插件的 patch 中启用，功能可用，但插件页只会显示 `dsh-idea-shell` 一个条目。
-
 ### DSH Desktop
 
 1. 打开 **插件 → 添加插件**。
-2. 填入上面的四包命令（桌面版等价于在 profile 中执行同一条 `dsh plugin add`）。
+2. 填入 `https://github.com/GYL521/dsh-idea-shell`（如果已发布到 npm，也可以填 `dsh-idea-shell`）。
 3. 按提示重启/刷新 DeepSeek Harness。
 
 桌面端 profile 由 Electron 应用独占管理，请用应用内的插件页安装，不要直接改 `profiles/desktop`。
+
+### 可选配套插件
+
+需要插件市场、更强侧边栏或 `billion-context` 压缩策略时，请另行安装与当前 DSH 兼容的版本。例如在 DSH 0.3.0-rc.2 上可以使用 `dshmarket@1.88.2`、`dsh-better-sidebar@0.35.1`、`billion-context@0.1.219`；具体以各包声明的 DSH 兼容范围为准。它们由各自的 bundle 补丁启用，本插件不再挂载或配置它们。
 
 ## 使用
 
 - 左侧树选择文件；`.md` 文件默认进入预览，可切到编辑/分栏。
 - `Ctrl+S` 保存，未保存时关闭/切换文件会提示。
 - 对话里点文件引用，预览会直接打开到中间文件区。
-- 顶部会话标签可切换最近会话；资源管理器的「版本控制」页签查看 Git 状态，「Git 历史」页签浏览提交并打开提交差异。
+- 右侧顶部是原生工作区浏览器（可折叠、可拖拽高度），下方会话标签切换所有已打开会话；资源管理器的「版本控制」页签查看 Git 状态，「Git 历史」页签浏览提交并打开提交差异。
 
 ## 权限与安全
 

@@ -1,11 +1,11 @@
 /**
  * @local/idea-shell — an IDEA-style three-pane shell for the DSH Web GUI.
  *
- *   ┌───────────────────────────┬──────────────────────────────────────┐
- *   │ workspace file tree       │ editor (view / edit / md preview)    │
- *   ├───────────────────────────┴──────────────────────────────────────┤
- *   │ conversation (message list + composer)                           │
- *   └──────────────────────────────────────────────────────────────────┘
+ *   ┌─────────────────────┬─────────────────────────────────┬─────────────────────┐
+ *   │ workspace file tree │ editor (view / edit / md)       │ workspace browser   │
+ *   │                     │                                 ├─────────────────────┤
+ *   │                     │                                 │ session tabs + chat │
+ *   └─────────────────────┴─────────────────────────────────┴─────────────────────┘
  *
  * The center pane is a real editor: a highlighted read view, a plain-text
  * editing surface with line numbers and tab/indent behaviour, save through the
@@ -33,16 +33,17 @@ window.__ModuleLoader__.load({
     const LEFT_MIN = 180
     const LEFT_MAX = 560
     const LEFT_RAIL = 30
-    const DOCK_MIN = 190
-    const TOP_MIN = 150
-    const DOCK_RATIO = 0.44
-    const NAV_DEFAULT = 260
-    const NAV_MIN = 200
-    const NAV_MAX = 460
-    const NAV_RAIL = 30
+    const RIGHT_DEFAULT = 460
+    const RIGHT_MIN = 360
+    const RIGHT_MAX = 720
+    const RIGHT_RAIL = 34
+    const WORK_RATIO = 0.30
+    const WORK_MAX_RATIO = 0.55
+    const WORK_MIN = 140
     const READ_LIMIT = 1500
     const READ_PAGE_LINES = 2000
-    const STORAGE_KEY = 'dsh.idea-shell.layout.v3'
+    const STORAGE_KEY = 'dsh.idea-shell.layout.v4'
+    const LEGACY_STORAGE_KEY = 'dsh.idea-shell.layout.v3'
     const FONT_KEY = 'dsh.idea-shell.fontSize.v1'
     const WRAP_KEY = 'dsh.idea-shell.wrap.v1'
     const MD_MODE_KEY = 'dsh.idea-shell.mdMode.v1'
@@ -64,6 +65,7 @@ window.__ModuleLoader__.load({
     const COPY = {
       files: '资源管理器',
       preview: '文件预览',
+      workspace: '工作区',
       chat: '对话',
       empty: '从左侧选择一个文件以查看内容',
       emptyHint: '支持查看与编辑 · Markdown 可直接预览 · 字号跟随对话',
@@ -82,6 +84,12 @@ window.__ModuleLoader__.load({
       expandNav: '展开导航侧边栏',
       collapseTree: '收起文件树',
       expandTree: '展开文件树',
+      collapseWork: '收起工作区',
+      expandWork: '展开工作区',
+      resizeWork: '拖动调整工作区高度（双击恢复默认）',
+      resizeRight: '拖动调整右栏宽度（双击恢复默认）',
+      collapseRight: '收起会话栏',
+      expandRight: '展开会话栏',
       collapseDock: '收起对话',
       expandDock: '展开对话',
       close: '关闭',
@@ -187,7 +195,7 @@ window.__ModuleLoader__.load({
       fileTabPreview: '预览：下一次单击打开的文件会替换它',
       fileTabPin: '已固定：双击打开，不会被预览替换',
       navMore: '更多',
-      navMoreTitle: '更多入口：新会话、插件、自动化任务',
+      navMoreTitle: '更多入口：插件、自动化任务',
       pluginPanel: '插件',
       schedulePanel: '自动化任务',
       newSession: '新会话',
@@ -909,7 +917,11 @@ window.__ModuleLoader__.load({
 
     function readLayout() {
       try {
+        // v4 moved the workspace/session into the right column. The v3 values
+        // for the old bottom dock and left navigation cannot be mapped, but the
+        // explorer width and collapse state still apply.
         const raw = window.localStorage.getItem(STORAGE_KEY)
+          || window.localStorage.getItem(LEGACY_STORAGE_KEY)
         if (!raw) return null
         const parsed = JSON.parse(raw)
         if (!parsed || typeof parsed !== 'object') return null
@@ -1222,6 +1234,8 @@ window.__ModuleLoader__.load({
       const { store, sessionId, cwd, entry, path, depth, selected, onOpen, onNodeMenu } = props
       const isDir = entry.type === 'directory'
       const [open, setOpen] = useState(false)
+      const rowRef = useRef(null)
+      const isSelected = !isDir && selected === path
       const indent = 8 + depth * 12
       // A single click previews the file (the preview tab is replaceable);
       // a double click pins it so a later preview cannot take its place.
@@ -1232,12 +1246,25 @@ window.__ModuleLoader__.load({
       const onDoubleClick = () => {
         if (!isDir) onOpen(path, { pin: true })
       }
+      // Follow the active preview file by opening its ancestor directories.
+      // The effect reacts to selection changes only, so a directory the user
+      // collapses by hand stays collapsed while that file remains active.
+      useEffect(() => {
+        if (!isDir || !selected) return
+        if (selected === path || selected.startsWith(path + '/')) setOpen(true)
+      }, [isDir, path, selected])
+      // Keep the currently previewed file inside the tree viewport.
+      useEffect(() => {
+        if (!isSelected || !rowRef.current) return
+        rowRef.current.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
+      }, [isSelected])
       return h(React.Fragment, null,
         h('div', {
+          ref: rowRef,
           className: 'idea-row',
           style: { paddingLeft: indent },
           'data-dir': isDir || undefined,
-          'data-selected': !isDir && selected === path ? '' : undefined,
+          'data-selected': isSelected ? '' : undefined,
           role: 'treeitem',
           title: path,
           onClick,
@@ -3419,6 +3446,18 @@ window.__ModuleLoader__.load({
       }, h('span', { className: 'idea-splitter-grip' }))
     }
 
+    /** A horizontal divider between the workspace browser and session area. */
+    function SplitterH({ onPointerDown, onReset, title }) {
+      return h('div', {
+        className: 'idea-splitter idea-splitter-h',
+        role: 'separator',
+        'aria-orientation': 'horizontal',
+        title,
+        onPointerDown,
+        onDoubleClick: onReset,
+      }, h('span', { className: 'idea-splitter-grip' }))
+    }
+
     function EmptyPane({ treeHidden, onExpandTree }) {
       return h(React.Fragment, null,
         h('div', { className: 'idea-bar' },
@@ -3505,6 +3544,7 @@ window.__ModuleLoader__.load({
 }
 #idea-shell-root .idea-center {
   display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0;
+  position: relative; overflow: hidden;
   background: var(--dsw-alias-bg-base, transparent);
 }
 #idea-shell-root .idea-rail {
@@ -4092,33 +4132,42 @@ window.__ModuleLoader__.load({
 #idea-shell-root .idea-md-pre code { background: transparent; border: 0; padding: 0; font-size: 1em; }
 #idea-shell-root .idea-md-pre .idea-line { white-space: pre; }
 
-/* dock / navigation (unchanged frame) */
-#idea-shell-root .idea-dock {
-  display: flex; flex-direction: column; flex: 0 0 auto; min-height: 0;
-  border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+/* Three-column frame: explorer / preview / workspace browser + session area.
+   The native sidebar is reused inside .idea-work; no browser UI is rebuilt. */
+#idea-shell-root .idea-right {
+  flex: 0 0 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  overflow: hidden; background: var(--dsw-alias-bg-base, transparent);
+  border-left: 1px solid color-mix(in srgb, currentColor 16%, transparent);
 }
-#idea-shell-root .idea-dock-body { flex: 1 1 auto; min-height: 0; display: flex; }
-#idea-shell-root .idea-dock-body > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
-#idea-shell-root .idea-dock-body > .idea-nav {
+#idea-shell-root .idea-right-body {
+  flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0;
+}
+#idea-shell-root .idea-rightrail {
+  flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; gap: 8px;
+  min-height: 0; overflow: hidden; padding-top: 8px;
+}
+#idea-shell-root .idea-rightrail-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+  background: #b0742a; animation: idea-tab-pulse 1.1s ease-in-out infinite;
+}
+#idea-shell-root .idea-work {
   flex: 0 0 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0;
   overflow: hidden; background: color-mix(in srgb, currentColor 3%, transparent);
-  border-right: 1px solid color-mix(in srgb, currentColor 12%, transparent);
 }
-#idea-shell-root .idea-nav > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
-/* The navigation column keeps one footer affordance: the shipped New Session
-   row and the panel launcher rail fold into the "…" menu, so the bottom-left
-   of the drawer is a single entry point instead of four scattered ones. */
-#idea-shell-root .idea-nav > .idea-nav-body {
+#idea-shell-root .idea-work > .idea-nav-body {
   flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;
 }
-#idea-shell-root .idea-nav > .idea-nav-body > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+#idea-shell-root .idea-nav-body > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+/* The shipped workspace browser is kept, but its navigation rail and New
+   Session row are replaced by this shell's tab strip and "…" launcher. */
 #idea-shell-root .idea-nav-body [data-sidebar-scrollport] > nav[aria-label] { display: none !important; }
 #idea-shell-root .idea-nav-body [class*="panelList"] { display: none !important; }
 #idea-shell-root .idea-nav-body [class*="newSession"] { display: none !important; }
-#idea-shell-root .idea-dock-body > .idea-nav > .idea-nav-more {
-  flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-start;
-  padding: 2px 4px; border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+#idea-shell-root .idea-dock {
+  display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0;
 }
+#idea-shell-root .idea-nav-more { flex: 0 0 auto; display: flex; align-items: center; }
+#idea-shell-root .idea-nav-more-compact .idea-more-btn { padding: 0 5px; }
 #idea-shell-root .idea-more-btn {
   display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
   height: 24px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent;
@@ -4164,10 +4213,6 @@ window.__ModuleLoader__.load({
   max-width: min(80vw, 720px); white-space: normal; text-align: center;
   line-height: 1.45; background: #1f2328; color: #fff; font-size: 12px;
   pointer-events: none; box-shadow: 0 6px 20px rgba(0, 0, 0, .2);
-}
-#idea-shell-root .idea-dock-body > .idea-navrail {
-  flex: 0 0 auto; width: ${NAV_RAIL}px; display: flex; justify-content: center;
-  padding-top: 4px; border-right: 1px solid color-mix(in srgb, currentColor 12%, transparent);
 }
 /* Two compact rows. Row 1 is our session tab strip. Row 2 (directly under it)
    carries the shipped header: session title, mode and the chat view tabs, all
@@ -4229,6 +4274,14 @@ window.__ModuleLoader__.load({
   grid-column: 1 / -1; grid-row: 3; min-height: 0; min-width: 0;
   overflow: auto; height: auto;
 }
+/* Newer ui-conversation builds wrap the body in an extra display:contents
+   slot, so the real grid item is [data-conversation-content] itself. Without
+   this rule it auto-places beside the header and the composer overflows the
+   transcript. */
+#idea-shell-root .idea-dock-conversation:has([data-slot="conversation.session.header"]) [data-conversation-content] {
+  grid-column: 1 / -1; grid-row: 3; min-height: 0; min-width: 0;
+  overflow: hidden; height: auto;
+}
 /* The shipped running row sits in the transcript, above the composer, and
    used to reserve the band marked "1". Its state is mirrored beside the title
    instead, so hide the in-flow copy without losing the status service. */
@@ -4272,14 +4325,12 @@ window.__ModuleLoader__.load({
 #idea-shell-root .idea-splitter[data-active] .idea-splitter-grip {
   opacity: 1; background: color-mix(in srgb, #b0742a 78%, transparent);
 }
-#idea-shell-root .idea-dock-body > .idea-splitter { flex: 0 0 6px; min-width: 0; }
-#idea-shell-root .idea-drag-v {
-  flex: 0 0 6px; margin-bottom: -3px; cursor: row-resize;
-  background: transparent; position: relative; z-index: 6;
+#idea-shell-root .idea-splitter-h { flex: 0 0 6px; cursor: row-resize; }
+#idea-shell-root .idea-splitter-h::before {
+  top: 50%; bottom: auto; left: 0; right: 0; width: auto; height: 2px;
+  transform: translateY(-50%);
 }
-#idea-shell-root .idea-drag-v:hover {
-  background: color-mix(in srgb, #b0742a 45%, transparent);
-}
+#idea-shell-root .idea-splitter-h .idea-splitter-grip { width: 30px; height: 6px; }
 /* Unified diff in the 变更 tab: a sticky hunk header, then clickable rows. */
 #idea-shell-root .idea-diffview { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 #idea-shell-root .idea-diffbar {
@@ -4358,14 +4409,14 @@ window.__ModuleLoader__.load({
   box-shadow: 0 8px 30px rgb(0 0 0 / .22);
 }
 #idea-shell-root .idea-drawer > * { flex: 1 1 auto; min-height: 0; }
-#idea-shell-root .idea-rightpane {
-  position: absolute; top: 0; bottom: 0; right: 0; z-index: 45;
+#idea-shell-root .idea-rightbar-cover {
+  position: absolute; top: 0; bottom: 0; right: 0; z-index: 5; max-width: 100%;
   display: flex; flex-direction: column; overflow: hidden;
   background: var(--dsh-background, Canvas);
   border-left: 1px solid color-mix(in srgb, currentColor 18%, transparent);
   box-shadow: -8px 0 24px rgb(0 0 0 / .16);
 }
-#idea-shell-root .idea-rightpane > * { flex: 1 1 auto; min-height: 0; }
+#idea-shell-root .idea-rightbar-cover > * { flex: 1 1 auto; min-height: 0; }
 
 /* syntax colors (light) */
 #idea-shell-root .tok-k { color: #cf222e; }
@@ -4388,14 +4439,18 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
 
 /* The shipped brand row duplicates the product mark; the tree header already
    carries the workspace identity, so the 60px logo block is dead space here. */
-#idea-shell-root .idea-nav [class*="logoRow"] { display: none !important; }
+#idea-shell-root .idea-nav-body [class*="logoRow"] { display: none !important; }
 
 /* Session-opened previews and the docked conversation both use the full
    width of the center/dock columns. The conversation width is a CSS variable
    set on [data-conversation-content]; the inline width controls are hidden
    because the idea-shell column is no longer user-resizable. */
 #idea-shell-root .idea-dock [data-conversation-content] {
-  --dsh-chat-user-width: 100% !important;
+  /* This axis feeds registered <length> properties in newer ui-conversation
+     builds; a percentage makes them invalid and resolves to 0px, which in
+     turn lets the native session panel reserve most of the dock. The measured
+     viewport length keeps the conversation full-width instead. */
+  --dsh-chat-user-width: var(--dsh-conversation-viewport-width) !important;
   --dsh-chat-content-width: 100% !important;
   --dsh-composer-card-max-width: 100% !important;
   --dsh-composer-side-clearance: 0px !important;
@@ -4406,6 +4461,16 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
   padding-right: 0 !important;
 }
 #idea-shell-root .idea-dock [data-conversation-content] [class*="widthHandle"] { display: none !important; }
+
+#idea-shell-root .idea-work-toggle {
+  display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto;
+  height: 24px; padding: 0 6px; opacity: .76; white-space: nowrap;
+  font-size: 11px;
+}
+#idea-shell-root .idea-work-toggle:hover { opacity: 1; }
+#idea-shell-root .idea-work-toggle-icon { display: inline-flex; transition: transform .12s ease; }
+#idea-shell-root .idea-work-toggle[data-open] .idea-work-toggle-icon { transform: rotate(90deg); }
+#idea-shell-root .idea-flip-x { display: inline-flex; transform: rotate(180deg); }
 
 #idea-shell-root .idea-session-tabs {
   display: flex; align-items: center; gap: 2px; min-width: 0; flex: 0 1 auto;
@@ -4866,54 +4931,38 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const toggle = () => {
             if (open) { close(); return }
             const rect = buttonRef.current ? buttonRef.current.getBoundingClientRect() : null
+            const viewportWidth = window.innerWidth || 1200
+            const viewportHeight = window.innerHeight || 800
             setPosition(rect
-              ? { left: Math.round(rect.left), bottom: Math.round((window.innerHeight || 800) - rect.top + 6) }
-              : { left: 12, bottom: 48 })
+              ? {
+                left: Math.max(8, Math.min(Math.round(rect.left), viewportWidth - 300)),
+                top: Math.min(Math.round(rect.bottom + 6), Math.max(8, viewportHeight - 240)),
+              }
+              : { left: 12, top: 48 })
             setOpen(true)
-          }
-          const newSession = () => {
-            close()
-            try {
-              if (startWorkspaceSession !== null) startWorkspaceSession()
-              else console.warn('[idea-shell] uiWorkspace is not ready yet')
-            } catch (cause) {
-              console.error('[idea-shell] new session failed', cause)
-            }
           }
           const openPanel = (id) => {
             close()
             try {
               layout.selectPanel(id)
-              if (typeof props.onPanelOpened === 'function') props.onPanelOpened()
             } catch (cause) {
               console.error('[idea-shell] panel select failed', cause)
             }
           }
-          const rows = [
-            h('button', {
-              key: 'new-session',
-              type: 'button',
-              role: 'menuitem',
-              className: 'idea-more-row',
-              onClick: newSession,
-            },
-            h('span', { className: 'idea-more-plus', 'aria-hidden': 'true' }, '+'),
-            h('span', { className: 'idea-more-label' }, COPY.newSession)),
-            ...panels.map((panel) => h('button', {
-              key: panel.id,
-              type: 'button',
-              role: 'menuitem',
-              className: 'idea-more-row',
-              title: panel.label,
-              onClick: () => openPanel(panel.id),
-            },
-            h('span', { className: 'idea-more-plus', 'aria-hidden': 'true' }, '·'),
-            h('span', { className: 'idea-more-label' }, panel.label))),
-          ]
+          const rows = panels.map((panel) => h('button', {
+            key: panel.id,
+            type: 'button',
+            role: 'menuitem',
+            className: 'idea-more-row',
+            title: panel.label,
+            onClick: () => openPanel(panel.id),
+          },
+          h('span', { className: 'idea-more-plus', 'aria-hidden': 'true' }, '·'),
+          h('span', { className: 'idea-more-label' }, panel.label)))
           if (panels.length === 0) {
             rows.push(h('div', { key: 'empty', className: 'idea-more-empty' }, COPY.noEntries))
           }
-          return h('div', { className: 'idea-nav-more' },
+          return h('div', { className: 'idea-nav-more' + (props.compact ? ' idea-nav-more-compact' : '') },
             h('button', {
               ref: buttonRef,
               type: 'button',
@@ -4925,7 +4974,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               onClick: toggle,
             },
             h('span', { className: 'idea-more-dots', 'aria-hidden': 'true' }, '…'),
-            h('span', { className: 'idea-more-text' }, COPY.navMore)),
+            props.compact ? null : h('span', { className: 'idea-more-text' }, COPY.navMore)),
             open
               ? h('div', {
                 className: 'idea-more-menu',
@@ -4934,7 +4983,9 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 style: {
                   position: 'fixed',
                   left: (position ? position.left : 12) + 'px',
-                  bottom: (position ? position.bottom : 48) + 'px',
+                  top: (position ? position.top : 48) + 'px',
+                  maxHeight: Math.max(80, (window.innerHeight || 800) - (position ? position.top : 48) - 8) + 'px',
+                  overflowY: 'auto',
                   zIndex: 2147482000,
                 },
               }, rows)
@@ -4974,13 +5025,14 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const initial = useMemo(() => readLayout(), [])
           const [left, setLeft] = useState(() => clamp(initial?.left ?? LEFT_DEFAULT, LEFT_MIN, LEFT_MAX))
           const [treeHidden, setTreeHidden] = useState(Boolean(initial?.treeHidden))
-          const [dockHeight, setDockHeight] = useState(() => (
-            Number.isFinite(initial?.dock)
-              ? initial.dock
-              : Math.round((window.innerHeight || 800) * DOCK_RATIO)
+          const [rightWidth, setRightWidth] = useState(() => clamp(initial?.right ?? RIGHT_DEFAULT, RIGHT_MIN, RIGHT_MAX))
+          const [rightHidden, setRightHidden] = useState(Boolean(initial?.rightHidden))
+          const [workHeight, setWorkHeight] = useState(() => (
+            Number.isFinite(initial?.work)
+              ? initial.work
+              : Math.round((window.innerHeight || 800) * WORK_RATIO)
           ))
-          const [navWidth, setNavWidth] = useState(() => clamp(initial?.nav ?? NAV_DEFAULT, NAV_MIN, NAV_MAX))
-          const [navHidden, setNavHidden] = useState(Boolean(initial?.navHidden))
+          const [workHidden, setWorkHidden] = useState(Boolean(initial?.workHidden))
           const [selected, setSelected] = useState(null)
           const [tabs, setTabs] = useState([])
           const [fontOffset, setFontOffset] = useState(() => readNumberPreference(FONT_KEY, 0))
@@ -5003,6 +5055,10 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const [nodeMenu, setNodeMenu] = useState(null)
           const [notice, setNotice] = useState('')
           const noticeTimer = useRef(0)
+          const changeView = useCallback((next) => {
+            setView(next)
+            savePreference(EXPLORER_VIEW_KEY, next)
+          }, [])
 
           useEffect(() => () => {
             if (noticeTimer.current) window.clearTimeout(noticeTimer.current)
@@ -5116,12 +5172,12 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (incomingPreview.sessionId !== sessionId) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
-            setTreeHidden(false)
+            changeView('files')
             setCommitView(null)
             setTabs((previous) => mountTab(previous, incomingPreview.path, true))
             setSelected(incomingPreview.path)
             try { layout.closeRightbar() } catch {}
-          }, [incomingPreview, sessionId])
+          }, [incomingPreview, sessionId, changeView])
 
           const switchSession = useCallback((nextId) => {
             if (!nextId || nextId === sessionId) return
@@ -5135,6 +5191,15 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               console.error('[idea-shell] session switch failed', cause)
             }
           }, [sessionId])
+
+          const createSession = useCallback(() => {
+            try {
+              if (startWorkspaceSession !== null) startWorkspaceSession()
+              else console.warn('[idea-shell] uiWorkspace is not ready yet')
+            } catch (cause) {
+              console.error('[idea-shell] new session failed', cause)
+            }
+          }, [])
 
           // Closing a tab only detaches it from the strip; the Session stays
           // in the workspace and regains a tab when it is opened again.
@@ -5153,8 +5218,8 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           }, [])
 
           useEffect(() => {
-            saveLayout({ left, dock: dockHeight, treeHidden, nav: navWidth, navHidden })
-          }, [left, dockHeight, treeHidden, navWidth, navHidden])
+            saveLayout({ left, treeHidden, right: rightWidth, rightHidden, work: workHeight, workHidden })
+          }, [left, treeHidden, rightWidth, rightHidden, workHeight, workHidden])
 
           // Switching conversations keeps the files that are open: the strip
           // belongs to the editor, not to one conversation's address.
@@ -5166,15 +5231,18 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const onLeftMove = useCallback((start, dx) => {
             setLeft(clamp(start + dx, LEFT_MIN, LEFT_MAX))
           }, [])
-          const onDockStart = useCallback(() => dockHeight, [dockHeight])
-          const onDockMove = useCallback((start, _dx, dy) => {
-            setDockHeight(Math.max(DOCK_MIN, start - dy))
+          const onRightStart = useCallback(() => rightWidth, [rightWidth])
+          const onRightMove = useCallback((start, dx) => {
+            setRightWidth(clamp(start - dx, RIGHT_MIN, RIGHT_MAX))
+          }, [])
+          const onWorkStart = useCallback(() => workHeight, [workHeight])
+          const onWorkMove = useCallback((start, _dx, dy) => {
+            const maximum = Math.max(WORK_MIN, Math.round((window.innerHeight || 800) * WORK_MAX_RATIO))
+            setWorkHeight(clamp(start + dy, WORK_MIN, maximum))
           }, [])
           const leftHandle = useDrag(onLeftStart, onLeftMove)
-          const dockHandle = useDrag(onDockStart, onDockMove, 'y')
-          const navHandle = useDrag(() => navWidth, (start, dx) => {
-            setNavWidth(clamp(start + dx, NAV_MIN, NAV_MAX))
-          })
+          const rightHandle = useDrag(onRightStart, onRightMove)
+          const workHandle = useDrag(onWorkStart, onWorkMove, 'y')
 
           const changeFontOffset = useCallback((next) => {
             const value = clamp(next, FONT_MIN_OFFSET, FONT_MAX_OFFSET)
@@ -5197,11 +5265,6 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             savePreference(CODE_MODE_KEY, next)
           }, [])
 
-          const changeView = useCallback((next) => {
-            setView(next)
-            savePreference(EXPLORER_VIEW_KEY, next)
-          }, [])
-
           const openFile = useCallback((next, options) => {
             if (!next) return
             const wantsDiff = Boolean(options && options.diff)
@@ -5209,16 +5272,18 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setCommitView(null)
             if (next === selected) {
               // Still honour the request when the file is already open.
+              changeView('files')
               if (pin) setTabs((previous) => mountTab(previous, next, true))
               if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
               return
             }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
+            changeView('files')
             dirtyRef.current = false
             setTabs((previous) => mountTab(previous, next, pin))
             setSelected(next)
             if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
-          }, [selected])
+          }, [selected, changeView])
 
           /** Activation from the strip itself: switches without adding a tab. */
           const activateTab = useCallback((next, options) => {
@@ -5236,7 +5301,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!target || !target.path || !target.rev) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
-            setTreeHidden(false)
+            changeView('files')
             setTabs((previous) => mountTab(previous, target.path, true))
             setSelected(target.path)
             setCommitView({
@@ -5246,7 +5311,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               subject: target.subject || '',
               nonce: Date.now(),
             })
-          }, [])
+          }, [changeView])
 
           const closeTab = useCallback((target) => {
             const index = tabs.findIndex((tab) => tab.path === target)
@@ -5283,8 +5348,9 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const windowsTitlebar = typeof document !== 'undefined'
             && document.documentElement.hasAttribute('data-windows-titlebar')
 
-          const height = window.innerHeight || 0
-          const dock = clamp(dockHeight, DOCK_MIN, Math.max(DOCK_MIN, height - TOP_MIN))
+          const height = window.innerHeight || 800
+          const workMaximum = Math.max(WORK_MIN, Math.round(height * WORK_MAX_RATIO))
+          const work = clamp(workHeight, WORK_MIN, workMaximum)
           const leftWidth = treeHidden ? 0 : left
 
           const conversation = renderSlot('main', {}, { entryKey: panelId ?? 'conversation' })
@@ -5384,6 +5450,17 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             '--idea-font-size': 'calc(var(--dsh-content-font-size, 14px) + ' + fontOffset + 'px)',
           }
 
+          const rightbar = info?.rightbar?.shown
+            ? h('aside', {
+              className: 'idea-rightbar-cover',
+              style: { width: info.rightbar.width || 420 },
+            }, renderSlot('rightbar', {
+              width: info.rightbar.width || 420,
+              viewportWidth: window.innerWidth,
+              canShow: true,
+            }))
+            : null
+
           const previewPane = h('div', { className: 'idea-center', style: fontStyle },
             h(FileTabs, {
               tabs,
@@ -5422,94 +5499,109 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 },
               })
               : h(EmptyPane, { treeHidden, onExpandTree: () => setTreeHidden(false) }),
+            rightbar,
           )
-
-          const rightbar = info?.rightbar?.shown
-            ? h('aside', {
-              className: 'idea-rightpane',
-              style: { width: info.rightbar.width || 420 },
-            }, renderSlot('rightbar', {
-              width: info.rightbar.width || 420,
-              viewportWidth: window.innerWidth,
-              canShow: true,
-            }))
-            : null
 
           const renderNav = () => {
             try {
-              return renderSlot('sidebar', { collapsed: false, width: navWidth, drawer: true })
+              return renderSlot('sidebar', { collapsed: false, width: rightWidth, drawer: true })
             } catch (cause) {
               console.error('[idea-shell] sidebar slot failed', cause)
               return h('div', { className: 'idea-note' }, '侧边栏加载失败: ' + String(cause && cause.message ? cause.message : cause))
             }
           }
 
-          const navPane = navHidden
-            ? h('div', { className: 'idea-navrail' },
-              h('button', {
-                className: 'idea-btn',
-                title: COPY.expandNav,
-                onClick: () => setNavHidden(false),
-              }, '☰'),
-            )
-            : h('aside', { className: 'idea-nav', style: { width: navWidth } },
+          const workspace = workHidden
+            ? null
+            : h('section', { className: 'idea-work', style: { height: work } },
               h('div', { className: 'idea-nav-body' }, renderNav()),
-              // One footer affordance instead of a scattered launcher row.
-              h(NavMore, {
-                onPanelOpened: () => setDockHeight((value) => (
-                  Math.max(value, Math.round((window.innerHeight || 800) * 0.62))
-                )),
-              }),
             )
 
-          // The tab strip lives inside the conversation column, so its left
-          // edge lines up with the chat area rather than the dock's left edge.
-          const dockPane = h('section', {
-            className: 'idea-dock',
-            style: { height: dock },
-          },
-            h('div', { className: 'idea-dock-body' },
-              navPane,
-              navHidden ? null : h(Splitter, {
-                onPointerDown: navHandle,
-                onReset: () => setNavWidth(NAV_DEFAULT),
-                title: COPY.resizeNav,
-              }),
-              h('div', { className: 'idea-dock-main' },
-                h('div', { className: 'idea-bar idea-dock-bar', 'aria-label': COPY.tabsAria },
-                  h(SessionTabs, {
-                    useSessions: sessionsHook,
-                    activeId: sessionId,
-                    onSwitch: switchSession,
-                    onRemoved: hideSessionTab,
-                    statusStore: tabsServices.status,
-                  }),
-                  // A global panel opened from the "…" menu takes over the
-                  // dock; this chip is the way back to the conversation.
-                  panelId !== null
-                    ? h('button', {
-                      className: 'idea-btn',
-                      title: COPY.backToChat,
-                      onClick: () => { try { layout.selectPanel(null) } catch (cause) { console.error('[idea-shell] back to chat failed', cause) } },
-                    }, '✕ ' + COPY.backToChat)
-                    : null,
-                  h('span', { className: 'idea-spacer' }),
-                  h('button', {
+          const sessionPane = h('section', { className: 'idea-dock' },
+            h('div', { className: 'idea-dock-main' },
+              h('div', { className: 'idea-bar idea-dock-bar', 'aria-label': COPY.tabsAria },
+                h('button', {
+                  type: 'button',
+                  className: 'idea-btn idea-work-toggle',
+                  title: workHidden ? COPY.expandWork : COPY.collapseWork,
+                  'aria-expanded': workHidden ? 'false' : 'true',
+                  'data-open': workHidden ? undefined : '',
+                  onClick: () => setWorkHidden(!workHidden),
+                },
+                h('span', { className: 'idea-work-toggle-icon' }, h(Icon, { name: 'chevron' })),
+                h('span', null, COPY.workspace)),
+                h(SessionTabs, {
+                  useSessions: sessionsHook,
+                  activeId: sessionId,
+                  onSwitch: switchSession,
+                  onRemoved: hideSessionTab,
+                  statusStore: tabsServices.status,
+                }),
+                h('button', {
+                  type: 'button',
+                  className: 'idea-btn idea-iconbtn',
+                  title: COPY.newSession,
+                  'aria-label': COPY.newSession,
+                  onClick: createSession,
+                }, h(Icon, { name: 'plus' })),
+                // A global panel opened from the "…" menu takes over the
+                // session area; this chip is the way back to the conversation.
+                panelId !== null
+                  ? h('button', {
                     className: 'idea-btn',
-                    title: navHidden ? COPY.expandNav : COPY.collapseNav,
-                    onClick: () => setNavHidden(!navHidden),
-                  }, navHidden ? '☰' : '‹'),
-                ),
-                h('div', { className: 'idea-dock-conversation' }, conversation),
-                running
-                  ? h('div', {
-                    className: 'idea-run-status',
-                    title: COPY.tabRunning,
-                  },
-                  h('span', { className: 'idea-run-dot', 'aria-hidden': 'true' }),
-                  h('span', null, COPY.runStatus + (runSeconds > 0 ? ' · ' + runSeconds + ' 秒' : '')))
+                    title: COPY.backToChat,
+                    onClick: () => { try { layout.selectPanel(null) } catch (cause) { console.error('[idea-shell] back to chat failed', cause) } },
+                  }, '✕ ' + COPY.backToChat)
                   : null,
+                h('span', { className: 'idea-spacer' }),
+                h(NavMore, { compact: true }),
+                h('button', {
+                  type: 'button',
+                  className: 'idea-btn idea-iconbtn',
+                  title: COPY.collapseRight,
+                  'aria-label': COPY.collapseRight,
+                  onClick: () => setRightHidden(true),
+                }, h(Icon, { name: 'chevron' })),
               ),
+              h('div', { className: 'idea-dock-conversation' }, conversation),
+              running
+                ? h('div', {
+                  className: 'idea-run-status',
+                  title: COPY.tabRunning,
+                },
+                h('span', { className: 'idea-run-dot', 'aria-hidden': 'true' }),
+                h('span', null, COPY.runStatus + (runSeconds > 0 ? ' · ' + runSeconds + ' 秒' : '')))
+                : null,
+            ),
+          )
+
+          const rightPane = h('aside', {
+            className: 'idea-right',
+            style: { width: rightHidden ? RIGHT_RAIL : rightWidth },
+          },
+            rightHidden
+              ? h('div', { className: 'idea-rightrail' },
+                h('button', {
+                  type: 'button',
+                  className: 'idea-btn idea-iconbtn',
+                  title: COPY.expandRight + (running ? ' · ' + COPY.tabRunning : ''),
+                  'aria-label': COPY.expandRight,
+                  onClick: () => setRightHidden(false),
+                }, h('span', { className: 'idea-flip-x' }, h(Icon, { name: 'chevron' }))),
+                running ? h('span', { className: 'idea-rightrail-dot', 'aria-hidden': 'true' }) : null,
+              )
+              : null,
+            h('div', {
+              className: 'idea-right-body',
+              style: rightHidden ? { display: 'none' } : undefined,
+            },
+              workspace,
+              workHidden ? null : h(SplitterH, {
+                onPointerDown: workHandle,
+                onReset: () => setWorkHeight(Math.round((window.innerHeight || 800) * WORK_RATIO)),
+                title: COPY.resizeWork,
+              }),
+              sessionPane,
             ),
           )
 
@@ -5523,11 +5615,14 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 title: COPY.resizeTree,
               }),
               previewPane,
-              rightbar,
+              rightHidden ? null : h(Splitter, {
+                onPointerDown: rightHandle,
+                onReset: () => setRightWidth(RIGHT_DEFAULT),
+                title: COPY.resizeRight,
+              }),
+              rightPane,
             ),
             bottomSeat ? h('div', { className: 'idea-bottom-seat' }, bottomSeat) : null,
-            h('div', { className: 'idea-drag-v', onPointerDown: dockHandle }),
-            dockPane,
             nodeMenu
               ? h('div', {
                 className: 'idea-node-menu',
