@@ -90,6 +90,8 @@ window.__ModuleLoader__.load({
       resizeRight: '拖动调整右栏宽度（双击恢复默认）',
       collapseRight: '隐藏右侧栏',
       expandRight: '展开右侧栏',
+      expandPreview: '扩充会话空间',
+      restorePreview: '恢复布局',
       collapseDock: '收起对话',
       expandDock: '展开对话',
       close: '关闭',
@@ -1286,6 +1288,7 @@ window.__ModuleLoader__.load({
       eye: 'M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z',
       split: 'M4 4h16v16H4zM12 4v16',
       panelRight: 'M4 4h16v16H4zM15 4v16',
+      expandChat: 'M4 4h16v16H4zM9 4v16M18 12h-6M15 9l-3 3 3 3',
       wrap: 'M4 6h16M4 12h9a3 3 0 1 1 0 6H8M4 18h2',
       file: 'M6 2h8l4 4v16H6zM14 2v5h5',
       folder: 'M3 6h6l2 2h10v11H3z',
@@ -3016,7 +3019,7 @@ window.__ModuleLoader__.load({
         remote, sessionId, cwd, path, treeHidden, onExpandTree, onClose, onOpenFile,
         onDirtyChange, mdMode, onMdModeChange, codeMode, onCodeModeChange,
         wrap, onWrapChange, fontOffset, onFontOffsetChange, diffHint, onSaved, commit,
-        rightHidden, onToggleRight, onReveal,
+        rightHidden, onToggleRight, onTogglePreview, previewHidden, onReveal,
       } = props
       const kind = useMemo(() => fileKind(path), [path])
       const inCommit = Boolean(commit && commit.rev)
@@ -3229,7 +3232,7 @@ window.__ModuleLoader__.load({
       // Ctrl+F belongs to the open file. Capture phase keeps DSH's global
       // shortcut from opening a session search instead.
       useEffect(() => {
-        if (!ready || inCommit) return undefined
+        if (!ready || inCommit || previewHidden) return undefined
         const handler = (event) => {
           if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f') return
           event.preventDefault()
@@ -3239,10 +3242,10 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('keydown', handler, true)
         return () => window.removeEventListener('keydown', handler, true)
-      }, [ready, inCommit])
+      }, [ready, inCommit, previewHidden])
 
       useEffect(() => {
-        if (!findOpen) return undefined
+        if (!findOpen || previewHidden) return undefined
         const handler = (event) => {
           if (event.key !== 'Escape') return
           event.preventDefault()
@@ -3251,7 +3254,7 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('keydown', handler, true)
         return () => window.removeEventListener('keydown', handler, true)
-      }, [findOpen, closeFind])
+      }, [findOpen, closeFind, previewHidden])
 
       const findTarget = findOpen && activeMatch >= 0
         ? {
@@ -3446,6 +3449,11 @@ window.__ModuleLoader__.load({
           }) : null,
           inCommit ? null : iconButton('refresh', COPY.refresh, refresh),
           iconButton('close', COPY.close, close),
+          iconButton('expandChat', COPY.expandPreview, onTogglePreview, {
+            'data-preview-toggle': 'file',
+            'aria-controls': 'idea-session-pane',
+            'aria-expanded': previewHidden ? 'true' : 'false',
+          }),
           iconButton('panelRight', rightHidden ? COPY.expandRight : COPY.collapseRight, onToggleRight, {
             'aria-expanded': rightHidden ? 'false' : 'true',
             'data-right-toggle': 'file',
@@ -3602,12 +3610,17 @@ window.__ModuleLoader__.load({
       }, h('span', { className: 'idea-splitter-grip' }))
     }
 
-    function EmptyPane({ treeHidden, onExpandTree, rightHidden, onToggleRight }) {
+    function EmptyPane({ treeHidden, onExpandTree, rightHidden, onToggleRight, onTogglePreview, previewHidden }) {
       return h(React.Fragment, null,
         h('div', { className: 'idea-bar' },
           treeHidden ? iconButton('menu', COPY.expandTree, onExpandTree) : null,
           h('span', { className: 'idea-bar-title' }, COPY.preview),
           h('span', { className: 'idea-spacer' }),
+          iconButton('expandChat', COPY.expandPreview, onTogglePreview, {
+            'data-preview-toggle': 'file',
+            'aria-controls': 'idea-session-pane',
+            'aria-expanded': previewHidden ? 'true' : 'false',
+          }),
           iconButton('panelRight', rightHidden ? COPY.expandRight : COPY.collapseRight, onToggleRight, {
             'aria-expanded': rightHidden ? 'false' : 'true',
             'data-right-toggle': 'file',
@@ -4289,6 +4302,7 @@ window.__ModuleLoader__.load({
   overflow: hidden; background: var(--dsw-alias-bg-base, transparent);
   border-left: 1px solid color-mix(in srgb, currentColor 16%, transparent);
 }
+#idea-shell-root .idea-right[data-expanded] { border-left: 0; }
 #idea-shell-root .idea-right-body {
   flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0;
 }
@@ -5171,7 +5185,40 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const [treeHidden, setTreeHidden] = useState(Boolean(initial?.treeHidden))
           const [rightWidth, setRightWidth] = useState(() => clamp(initial?.right ?? RIGHT_DEFAULT, RIGHT_MIN, RIGHT_MAX))
           const [rightHidden, setRightHidden] = useState(Boolean(initial?.rightHidden))
-          const toggleRight = useCallback(() => setRightHidden((value) => !value), [])
+          // "Expand space" hides the file preview so the right column (workspace
+          // browser + conversation) can grow into it. It is independent from
+          // hiding the whole right column, and the preview stays mounted so an
+          // unsaved draft is never lost while it is out of sight.
+          const [previewHidden, setPreviewHidden] = useState(() => (
+            Boolean(initial?.previewHidden) && !Boolean(initial?.rightHidden)
+          ))
+          const dockPreviewToggleRef = useRef(null)
+          const toggleRight = useCallback(() => {
+            const next = !rightHidden
+            setRightHidden(next)
+            if (next) setPreviewHidden(false)
+          }, [rightHidden])
+          const togglePreview = useCallback(() => {
+            const next = !previewHidden
+            setPreviewHidden(next)
+            if (next) {
+              setRightHidden(false)
+              // Expanding the conversation closes a transient native preview
+              // overlay instead of letting it force the center pane back open.
+              try { layout.closeRightbar() } catch {}
+              // The preview toggle that was clicked disappears with the center
+              // pane; keep keyboard focus on the equivalent dock control.
+              window.requestAnimationFrame(() => {
+                const target = dockPreviewToggleRef.current
+                if (target && typeof target.focus === 'function') target.focus()
+              })
+            }
+          }, [previewHidden])
+          // A native preview (image/PDF/Office) opens as an overlay inside the
+          // center pane, so bring that pane back whenever one is requested.
+          useEffect(() => {
+            if (info?.rightbar?.shown) setPreviewHidden(false)
+          }, [info?.rightbar?.shown])
           const [workHeight, setWorkHeight] = useState(() => (
             Number.isFinite(initial?.work)
               ? initial.work
@@ -5332,6 +5379,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
             setCommitView(null)
+            setPreviewHidden(false)
             setTabs((previous) => mountTab(previous, incomingPreview.path, true))
             setSelected(incomingPreview.path)
             revealPath(incomingPreview.path, false)
@@ -5368,8 +5416,16 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           }, [sessionId, switchSession])
 
           useEffect(() => {
-            saveLayout({ left, treeHidden, right: rightWidth, rightHidden, work: workHeight, workHidden })
-          }, [left, treeHidden, rightWidth, rightHidden, workHeight, workHidden])
+            saveLayout({
+              left,
+              treeHidden,
+              right: rightWidth,
+              rightHidden,
+              previewHidden,
+              work: workHeight,
+              workHidden,
+            })
+          }, [left, treeHidden, rightWidth, rightHidden, previewHidden, workHeight, workHidden])
 
           // Switching conversations keeps the files that are open: the strip
           // belongs to the editor, not to one conversation's address.
@@ -5422,6 +5478,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setCommitView(null)
             if (next === selected) {
               // Still honour the request when the file is already open.
+              setPreviewHidden(false)
               if (pin) setTabs((previous) => mountTab(previous, next, true))
               if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
               revealPath(next, false)
@@ -5429,6 +5486,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
+            setPreviewHidden(false)
             setTabs((previous) => mountTab(previous, next, pin))
             setSelected(next)
             if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
@@ -5440,11 +5498,13 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!next) return
             if (options && options.pin) setTabs((previous) => mountTab(previous, next, true))
             if (next === selected) {
+              setPreviewHidden(false)
               revealPath(next, false)
               return
             }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
+            setPreviewHidden(false)
             setCommitView(null)
             setSelected(next)
             revealPath(next, false)
@@ -5455,6 +5515,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!target || !target.path || !target.rev) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
+            setPreviewHidden(false)
             setTabs((previous) => mountTab(previous, target.path, true))
             setSelected(target.path)
             setCommitView({
@@ -5617,7 +5678,10 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }))
             : null
 
-          const previewPane = h('div', { className: 'idea-center', style: fontStyle },
+          const previewPane = h('div', {
+            className: 'idea-center',
+            style: previewHidden ? { ...fontStyle, display: 'none' } : fontStyle,
+          },
             h(FileTabs, {
               tabs,
               activeId: selected,
@@ -5651,6 +5715,8 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 diffHint: diffTarget && diffTarget.path === selected ? diffTarget.nonce : 0,
                 rightHidden,
                 onToggleRight: toggleRight,
+                onTogglePreview: togglePreview,
+                previewHidden,
                 onReveal: revealSelected,
                 onSaved: () => {
                   setGitNonce((value) => value + 1)
@@ -5662,6 +5728,8 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 onExpandTree: () => setTreeHidden(false),
                 rightHidden,
                 onToggleRight: toggleRight,
+                onTogglePreview: togglePreview,
+                previewHidden,
               }),
             rightbar,
           )
@@ -5681,7 +5749,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               h('div', { className: 'idea-nav-body' }, renderNav()),
             )
 
-          const sessionPane = h('section', { className: 'idea-dock' },
+          const sessionPane = h('section', { className: 'idea-dock', id: 'idea-session-pane' },
             h('div', { className: 'idea-dock-main' },
               h('div', { className: 'idea-bar idea-dock-bar', 'aria-label': COPY.tabsAria },
                 h('button', {
@@ -5722,6 +5790,18 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 h('button', {
                   type: 'button',
                   className: 'idea-btn idea-iconbtn',
+                  title: previewHidden ? COPY.restorePreview : COPY.expandPreview,
+                  'aria-label': previewHidden ? COPY.restorePreview : COPY.expandPreview,
+                  'aria-expanded': previewHidden ? 'true' : 'false',
+                  'aria-controls': 'idea-session-pane',
+                  'data-preview-toggle': 'dock',
+                  'data-active': previewHidden ? '' : undefined,
+                  ref: dockPreviewToggleRef,
+                  onClick: togglePreview,
+                }, h(Icon, { name: 'expandChat' })),
+                h('button', {
+                  type: 'button',
+                  className: 'idea-btn idea-iconbtn',
                   title: COPY.collapseRight,
                   'aria-label': COPY.collapseRight,
                   'aria-expanded': 'true',
@@ -5743,7 +5823,12 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
 
           const rightPane = h('aside', {
             className: 'idea-right',
-            style: { width: rightHidden ? RIGHT_RAIL : rightWidth },
+            'data-expanded': previewHidden ? '' : undefined,
+            style: rightHidden
+              ? { width: RIGHT_RAIL }
+              : previewHidden
+                ? { width: 'auto', flex: '1 1 auto' }
+                : { width: rightWidth },
           },
             rightHidden
               ? h('div', { className: 'idea-rightrail' },
@@ -5783,7 +5868,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 title: COPY.resizeTree,
               }),
               previewPane,
-              rightHidden ? null : h(Splitter, {
+              rightHidden || previewHidden ? null : h(Splitter, {
                 onPointerDown: rightHandle,
                 onReset: () => setRightWidth(RIGHT_DEFAULT),
                 title: COPY.resizeRight,
