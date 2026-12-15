@@ -47,7 +47,6 @@ window.__ModuleLoader__.load({
     const FONT_KEY = 'dsh.idea-shell.fontSize.v1'
     const WRAP_KEY = 'dsh.idea-shell.wrap.v1'
     const MD_MODE_KEY = 'dsh.idea-shell.mdMode.v1'
-    const TOC_KEY = 'dsh.idea-shell.toc.v1'
     const CODE_MODE_KEY = 'dsh.idea-shell.codeMode.v1'
     const EXPLORER_VIEW_KEY = 'dsh.idea-shell.explorerView.v1'
     const TAB_CLOSED_KEY = 'dsh.idea-shell.tabsClosed.v1'
@@ -3170,20 +3169,9 @@ window.__ModuleLoader__.load({
       const [findOpenNonce, setFindOpenNonce] = useState(0)
       const splitRef = useRef(null)
       const previewScrollRef = useRef(null)
-      const [tocOpen, setTocOpen] = useState(() => {
-        try {
-          return window.localStorage.getItem(TOC_KEY) !== '0'
-        } catch {
-          return true
-        }
-      })
+      const [tocOpen, setTocOpen] = useState(false)
       const changeTocOpen = useCallback((next) => {
         setTocOpen(next)
-        try {
-          window.localStorage.setItem(TOC_KEY, next ? '1' : '0')
-        } catch {
-          // Storage can be unavailable; the toggle still works for this file.
-        }
       }, [])
 
       const markdownPreview = useMemo(() => {
@@ -3242,9 +3230,10 @@ window.__ModuleLoader__.load({
       const reload = useCallback(() => {
         if (dirty && !window.confirm(COPY.discard)) return false
         onDirtyChange(false)
+        changeTocOpen(true)
         setReloadToken((value) => value + 1)
         return true
-      }, [dirty, onDirtyChange])
+      }, [dirty, onDirtyChange, changeTocOpen])
 
       const refresh = useCallback(() => {
         if (!reload()) return
