@@ -76,7 +76,7 @@ window.__ModuleLoader__.load({
       emptyDir: '（空目录）',
       truncated: '（列表已截断）',
       more: '加载更多',
-      refresh: '重新加载文件',
+      refresh: '重新加载文件并定位',
       sessions: '会话',
       sessionList: '会话与会话列表',
       nav: '导航',
@@ -88,8 +88,8 @@ window.__ModuleLoader__.load({
       expandWork: '展开工作区',
       resizeWork: '拖动调整工作区高度（双击恢复默认）',
       resizeRight: '拖动调整右栏宽度（双击恢复默认）',
-      collapseRight: '收起会话栏',
-      expandRight: '展开会话栏',
+      collapseRight: '隐藏右侧栏',
+      expandRight: '展开右侧栏',
       collapseDock: '收起对话',
       expandDock: '展开对话',
       close: '关闭',
@@ -125,6 +125,7 @@ window.__ModuleLoader__.load({
       revealingFile: '正在打开资源管理器…',
       revealedFile: '已打开所在目录',
       revealFailed: '无法打开资源管理器',
+      revealOutside: '文件不在当前工作区，无法在资源管理器中定位',
       chars: '字符',
       line: '行',
       col: '列',
@@ -1087,9 +1088,83 @@ window.__ModuleLoader__.load({
       }
     }
 
+    const CHANGES_REVIEW_PREFIX = 'dsh-resource://changes-review/session/'
+
+    /**
+     * Decode one edited-file review resource address:
+     *   dsh-resource://changes-review/session/<sessionId>/<seq>/<turn>
+     * The address names a turn's change summary rather than a file; the
+     * chosen file is resolved from that summary when the card is clicked.
+     */
+    function previewAddressChanges(address) {
+      if (typeof address !== 'string' || !address.startsWith(CHANGES_REVIEW_PREFIX)) return null
+      const rest = address.slice(CHANGES_REVIEW_PREFIX.length).split(/[?#]/)[0]
+      const parts = rest.split('/')
+      if (parts.length !== 3) return null
+      const [rawSessionId, seqText, turnText] = parts
+      if (!rawSessionId || !/^\d+$/.test(seqText) || !/^[1-9]\d*$/.test(turnText)) return null
+      try {
+        const sessionId = decodeURIComponent(rawSessionId)
+        const seq = Number(seqText)
+        const turn = Number(turnText)
+        if (!sessionId || !Number.isSafeInteger(seq) || !Number.isSafeInteger(turn)) return null
+        return { sessionId, seq, turn }
+      } catch {
+        return null
+      }
+    }
+
+    /** Joins a change-summary path to its turn-start directory and normalizes slashes for the file workspace. */
+    function previewAbsolutePath(cwd, path) {
+      const raw = String(path || '')
+      if (!raw) return ''
+      const absolute = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(raw)
+      return (absolute ? raw : absolutePath(cwd, raw)).replace(/\\/g, '/')
+    }
+
+    /**
+     * Resolve the file behind one changes-review address through the Host's
+     * on-demand change summary. The summary is only served while its Session
+     * lives, exactly as for DSH's own review card.
+     */
+    async function previewChangesTarget(address, index) {
+      const review = previewAddressChanges(address)
+      if (!review) return null
+      const fileIndex = Number.isSafeInteger(index) && index >= 0 ? index : 0
+      const url = new URL('api/changes.summary', document.baseURI)
+      url.searchParams.set('sessionId', review.sessionId)
+      url.searchParams.set('seq', String(review.seq))
+      const response = await fetch(url, { cache: 'no-store' })
+      if (!response.ok) return null
+      const summary = await response.json()
+      if (!summary || !Array.isArray(summary.files) || typeof summary.cwd !== 'string') return null
+      const changed = summary.files[fileIndex]
+      if (!changed || typeof changed.path !== 'string' || !changed.path) return null
+      if (changed.binary === true || changed.oversized === true) return null
+      const path = previewAbsolutePath(summary.cwd, changed.path)
+      if (!path) return null
+      const kind = fileKind(path)
+      if (kind.image || BINARY_PREVIEW_EXTS.has(kind.ext)) return null
+      return {
+        sessionId: review.sessionId,
+        path,
+        line: null,
+        token: Date.now() + Math.random(),
+      }
+    }
+
     /* ── directory tree ──────────────────────────────────────────────── */
 
-    /** Directory listing cache shared by every tree row. */
+    /**
+     * Directory listing cache shared by every tree row. Listings are scoped to
+     * the workspace, not the Session selecting it, so Sessions that share a
+     * cwd see the same tree; the current Session is still used for the request.
+     */
+    // Expansion is UI state rather than directory data, so it lives across tree
+    // remounts (cwd switches and reopened shells) and is scoped to its workspace.
+    const expandedTreeDirs = new Set()
+    const treeExpansionKey = (cwd, path) => String(cwd || '') + '\u0000' + String(path || '')
+
     function createTreeStore(remote) {
       const cache = new Map()
       const listeners = new Set()
@@ -1104,16 +1179,16 @@ window.__ModuleLoader__.load({
         return () => listeners.delete(listener)
       }
 
-      const keyOf = (sessionId, path) => sessionId + '\u0000' + path
+      const keyOf = (cwd, path) => cwd + '\u0000' + path
 
       const set = (key, record) => {
         cache.set(key, record)
         notify()
       }
 
-      const load = async (sessionId, path) => {
-        if (!sessionId) return
-        const key = keyOf(sessionId, path)
+      const load = async (sessionId, cwd, path) => {
+        if (!sessionId || !cwd) return
+        const key = keyOf(cwd, path)
         const current = cache.get(key)
         if (current && (current.status === 'loading' || current.status === 'ready')) return
         set(key, { status: 'loading', entries: current?.entries ?? [], truncated: false, error: null })
@@ -1139,27 +1214,27 @@ window.__ModuleLoader__.load({
         set(key, { status: 'ready', entries, truncated: Boolean(listing.truncated), error: null })
       }
 
-      const refresh = (sessionId, path) => {
-        if (!sessionId) return
-        const key = keyOf(sessionId, path)
+      const refresh = (sessionId, cwd, path) => {
+        if (!sessionId || !cwd) return
+        const key = keyOf(cwd, path)
         cache.delete(key)
-        void load(sessionId, path)
+        void load(sessionId, cwd, path)
       }
 
-      const get = (sessionId, path) => cache.get(keyOf(sessionId, path)) ?? empty
+      const get = (cwd, path) => cache.get(keyOf(cwd, path)) ?? empty
 
       return { subscribe, load, refresh, get }
     }
 
     /** Subscribes one tree row to its directory listing. */
-    function useTreeRecord(store, sessionId, path) {
+    function useTreeRecord(store, sessionId, cwd, path) {
       const snapshot = useSyncExternalStore(
         store.subscribe,
-        () => store.get(sessionId, path),
+        () => store.get(cwd, path),
       )
       useEffect(() => {
-        void store.load(sessionId, path)
-      }, [store, sessionId, path])
+        void store.load(sessionId, cwd, path)
+      }, [store, sessionId, cwd, path])
       return snapshot
     }
 
@@ -1179,6 +1254,29 @@ window.__ModuleLoader__.load({
       return base + separator + relative.split('/').join(separator)
     }
 
+    /** Maps an editor path to a tree-relative path when it sits in this workspace. */
+    function relativeTreePath(cwd, path) {
+      const raw = String(path || '').replace(/\\/g, '/')
+      const cwdNorm = String(cwd || '').replace(/\\/g, '/')
+      if (!raw || !cwdNorm) return null
+      const absolute = /^(?:[A-Za-z]:\/|\/)/.test(raw)
+      if (!absolute) {
+        const relative = raw.replace(/^\.\//, '').replace(/\/+/g, '/')
+        if (!relative || relative === '.' || relative === '..' || relative.startsWith('../') || relative.includes('/../')) return null
+        return relative
+      }
+      const base = cwdNorm.replace(/\/+$/, '') || '/'
+      const windows = /^[A-Za-z]:\//.test(cwdNorm) || cwdNorm.startsWith('//')
+      const file = raw.startsWith('//') ? '//' + raw.slice(2).replace(/\/+/g, '/') : raw.replace(/\/+/g, '/')
+      const baseCmp = windows ? base.toLowerCase() : base
+      const fileCmp = windows ? file.toLowerCase() : file
+      if (fileCmp === baseCmp) return ''
+      if (fileCmp.startsWith((base === '/' ? '' : baseCmp) + '/')) {
+        return file.slice(base === '/' ? 1 : base.length + 1)
+      }
+      return null
+    }
+
     const ICONS = {
       menu: 'M4 6h16M4 12h16M4 18h16',
       close: 'M6 6l12 12M18 6L6 18',
@@ -1187,6 +1285,7 @@ window.__ModuleLoader__.load({
       edit: 'M4 20l4.6-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z',
       eye: 'M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z',
       split: 'M4 4h16v16H4zM12 4v16',
+      panelRight: 'M4 4h16v16H4zM15 4v16',
       wrap: 'M4 6h16M4 12h9a3 3 0 1 1 0 6H8M4 18h2',
       file: 'M6 2h8l4 4v16H6zM14 2v5h5',
       folder: 'M3 6h6l2 2h10v11H3z',
@@ -1231,9 +1330,10 @@ window.__ModuleLoader__.load({
     }
 
     function TreeNode(props) {
-      const { store, sessionId, cwd, entry, path, depth, selected, onOpen, onNodeMenu } = props
+      const { store, sessionId, cwd, entry, path, depth, selected, revealNonce, onOpen, onNodeMenu } = props
       const isDir = entry.type === 'directory'
-      const [open, setOpen] = useState(false)
+      const openKey = treeExpansionKey(cwd, path)
+      const [open, setOpen] = useState(() => expandedTreeDirs.has(openKey))
       const rowRef = useRef(null)
       const isSelected = !isDir && selected === path
       const indent = 8 + depth * 12
@@ -1252,12 +1352,16 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!isDir || !selected) return
         if (selected === path || selected.startsWith(path + '/')) setOpen(true)
-      }, [isDir, path, selected])
+      }, [isDir, path, selected, revealNonce])
+      useEffect(() => {
+        if (open) expandedTreeDirs.add(openKey)
+        else expandedTreeDirs.delete(openKey)
+      }, [open, openKey])
       // Keep the currently previewed file inside the tree viewport.
       useEffect(() => {
         if (!isSelected || !rowRef.current) return
         rowRef.current.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
-      }, [isSelected])
+      }, [isSelected, revealNonce])
       return h(React.Fragment, null,
         h('div', {
           ref: rowRef,
@@ -1290,8 +1394,8 @@ window.__ModuleLoader__.load({
     }
 
     function TreeList(props) {
-      const { store, sessionId, cwd, path, depth, selected, onOpen, onNodeMenu } = props
-      const record = useTreeRecord(store, sessionId, path)
+      const { store, sessionId, cwd, path, depth, selected, revealNonce, onOpen, onNodeMenu } = props
+      const record = useTreeRecord(store, sessionId, cwd, path)
       if (record.status === 'loading' && record.entries.length === 0) {
         return h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.loading)
       }
@@ -1311,6 +1415,7 @@ window.__ModuleLoader__.load({
           path: childPath(path, String(entry.name)),
           depth,
           selected,
+          revealNonce,
           onOpen,
           onNodeMenu,
         })),
@@ -1506,7 +1611,7 @@ window.__ModuleLoader__.load({
 
     /* ── conversation helpers ────────────────────────────────────────── */
 
-    /** The active conversation: the most recently updated session kept in view. */
+    /** Total local retention refs for a Session row. */
     function retainedCount(summary) {
       const retained = summary?.retainedBy
       if (retained === null || retained === undefined) return 0
@@ -1524,9 +1629,30 @@ window.__ModuleLoader__.load({
       return 1
     }
 
+    /**
+     * DSH marks the conversation shown in the main view by retaining it under
+     * `retainedBy.mainView`. Root slot props do not expose the local current
+     * Session binding, so this marker is the authoritative source here.
+     */
+    function mainViewCount(summary) {
+      const retained = summary?.retainedBy
+      if (retained === null || retained === undefined) return 0
+      if (typeof retained === 'number') return 0
+      const count = retained instanceof Map ? retained.get('mainView') : retained.mainView
+      const numeric = Number(count)
+      return Number.isFinite(numeric) ? numeric : 0
+    }
+
+    /**
+     * The conversation currently shown in the main view. Rows from DSH 0.2.x
+     * may not carry `mainView`; those fall back to the most recently updated
+     * retained row so the older compatibility range keeps working.
+     */
     function pickActive(state) {
       const ids = Array.isArray(state?.ids) ? state.ids : []
       const byId = state?.byId ?? {}
+      const active = Object.values(byId).find((summary) => mainViewCount(summary) > 0)
+      if (active) return active
       let best = null
       for (const id of ids) {
         const summary = byId[id]
@@ -1539,16 +1665,6 @@ window.__ModuleLoader__.load({
     const EMPTY_SESSION_TABS = []
 
     /** Subscribe to one Cordis snapshot store (status / workspace list). */
-    function useStoreValue(store) {
-      const [value, setValue] = React.useState(() => (store ? store.getSnapshot() : null))
-      React.useEffect(() => {
-        if (!store) return undefined
-        setValue(store.getSnapshot())
-        return store.subscribe(() => setValue(store.getSnapshot()))
-      }, [store])
-      return value
-    }
-
     /**
      * Eye-care overlay. The old separate bundle wrote `dsh.eye-care.enabled`,
      * so keeping that key preserves the user's current choice across the merge.
@@ -1628,18 +1744,20 @@ window.__ModuleLoader__.load({
 /**
      * Session tab strip above the conversation. The dock owns the selection:
      * clicking a tab calls uiWorkspace.openSession, the same navigation the
-     * shipped Workspace browser uses. Order is automatic: the open conversation
-     * stays leftmost and the rest follow by latest activity, so a session that
-     * just received a message (or finished a run) floats forward. Tabs can be
-     * hidden from the strip without touching the Session, and report activity:
-     * a pulsing dot while the session runs, a green mark once its task finished
-     * unopened.
+     * shipped Workspace browser uses. Tabs are ordered only by latest activity,
+     * so a session that just received a message (or finished a run) floats
+     * forward; clicking an older tab highlights it without changing the order.
+     * Tabs can be hidden from the strip without touching the Session, and
+     * report activity: a pulsing dot while the session runs, a green mark once
+     * its task finished unopened.
      */
     function SessionTabs(props) {
-      const { useSessions, activeId, onSwitch, onRemoved, statusStore } = props
+      const { useSessions, useSessionStatus, activeId, onSwitch, onRemoved } = props
+      const useStatus = useSessionStatus ?? useNoSessionStatus
       const state = useSessions((value) => value)
-      const statuses = useStoreValue(statusStore)
+      const statuses = useStatus((value) => value)
       const [closed, setClosed] = React.useState(readClosedTabs)
+      const stripRef = React.useRef(null)
       const items = React.useMemo(() => {
         if (!state || !Array.isArray(state.ids) || !state.byId) return EMPTY_SESSION_TABS
         const rows = []
@@ -1656,19 +1774,30 @@ window.__ModuleLoader__.load({
         return rows
       }, [state, closed])
 
-      // The currently open conversation is pinned left; everything else is
-      // ordered by its latest activity, with the title as a stable tie-break.
+      // Latest activity decides the order; selection is only a highlight. The
+      // title is a stable tie-break when two rows report the same timestamp.
       const rows = React.useMemo(() => {
         const next = items.slice()
         next.sort((a, b) => {
-          const aActive = a.id === activeId
-          const bActive = b.id === activeId
-          if (aActive !== bActive) return aActive ? -1 : 1
           if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
           return a.title.localeCompare(b.title)
         })
         return next
-      }, [items, activeId])
+      }, [items])
+
+      // With the active tab no longer pinned left, keep it in view when it is
+      // selected from elsewhere (for example the workspace browser). Scrolling
+      // never reorders the strip.
+      React.useEffect(() => {
+        const strip = stripRef.current
+        if (!strip || !activeId) return
+        const active = Array.from(strip.children).find((node) => node.getAttribute('data-active') !== null)
+        if (!active) return
+        const stripBox = strip.getBoundingClientRect()
+        const activeBox = active.getBoundingClientRect()
+        if (activeBox.left < stripBox.left) strip.scrollLeft -= stripBox.left - activeBox.left
+        else if (activeBox.right > stripBox.right) strip.scrollLeft += activeBox.right - stripBox.right
+      }, [activeId])
 
       // Navigating to a hidden Session from the workspace gives it its tab back.
       React.useEffect(() => {
@@ -1696,6 +1825,7 @@ window.__ModuleLoader__.load({
 
       if (rows.length === 0) return null
       return h('div', {
+        ref: stripRef,
         className: 'idea-session-tabs',
         role: 'tablist',
         'aria-label': COPY.tabsAria,
@@ -2415,6 +2545,8 @@ window.__ModuleLoader__.load({
     })
     const EMPTY_SESSIONS = { ids: [], byId: {} }
     const useNoSessions = (selector) => selector(EMPTY_SESSIONS)
+    const EMPTY_SESSION_STATUS = new Map()
+    const useNoSessionStatus = (selector) => selector(EMPTY_SESSION_STATUS)
 
     /* ── editor components ───────────────────────────────────────────── */
 
@@ -2884,6 +3016,7 @@ window.__ModuleLoader__.load({
         remote, sessionId, cwd, path, treeHidden, onExpandTree, onClose, onOpenFile,
         onDirtyChange, mdMode, onMdModeChange, codeMode, onCodeModeChange,
         wrap, onWrapChange, fontOffset, onFontOffsetChange, diffHint, onSaved, commit,
+        rightHidden, onToggleRight, onReveal,
       } = props
       const kind = useMemo(() => fileKind(path), [path])
       const inCommit = Boolean(commit && commit.rev)
@@ -2961,10 +3094,16 @@ window.__ModuleLoader__.load({
       }, [ready, dirty, saveStatus, cwd, path, draft, onDirtyChange])
 
       const reload = useCallback(() => {
-        if (dirty && !window.confirm(COPY.discard)) return
+        if (dirty && !window.confirm(COPY.discard)) return false
         onDirtyChange(false)
         setReloadToken((value) => value + 1)
+        return true
       }, [dirty, onDirtyChange])
+
+      const refresh = useCallback(() => {
+        if (!reload()) return
+        if (onReveal) onReveal()
+      }, [reload, onReveal])
 
       const close = useCallback(() => {
         if (dirty && !window.confirm(COPY.discard)) return
@@ -3305,8 +3444,13 @@ window.__ModuleLoader__.load({
             disabled: !dirty || saveStatus === 'saving' ? true : undefined,
             'data-dirty': dirty ? '' : undefined,
           }) : null,
-          inCommit ? null : iconButton('refresh', COPY.refresh, reload),
+          inCommit ? null : iconButton('refresh', COPY.refresh, refresh),
           iconButton('close', COPY.close, close),
+          iconButton('panelRight', rightHidden ? COPY.expandRight : COPY.collapseRight, onToggleRight, {
+            'aria-expanded': rightHidden ? 'false' : 'true',
+            'data-right-toggle': 'file',
+            'data-active': rightHidden ? '' : undefined,
+          }),
         ),
         findOpen && ready && !inCommit ? h(FindBar, {
           query: findQuery,
@@ -3458,11 +3602,17 @@ window.__ModuleLoader__.load({
       }, h('span', { className: 'idea-splitter-grip' }))
     }
 
-    function EmptyPane({ treeHidden, onExpandTree }) {
+    function EmptyPane({ treeHidden, onExpandTree, rightHidden, onToggleRight }) {
       return h(React.Fragment, null,
         h('div', { className: 'idea-bar' },
           treeHidden ? iconButton('menu', COPY.expandTree, onExpandTree) : null,
           h('span', { className: 'idea-bar-title' }, COPY.preview),
+          h('span', { className: 'idea-spacer' }),
+          iconButton('panelRight', rightHidden ? COPY.expandRight : COPY.collapseRight, onToggleRight, {
+            'aria-expanded': rightHidden ? 'false' : 'true',
+            'data-right-toggle': 'file',
+            'data-active': rightHidden ? '' : undefined,
+          }),
         ),
         h('div', { className: 'idea-preview-body' },
           h('div', { className: 'idea-empty' },
@@ -4470,7 +4620,6 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
 #idea-shell-root .idea-work-toggle:hover { opacity: 1; }
 #idea-shell-root .idea-work-toggle-icon { display: inline-flex; transition: transform .12s ease; }
 #idea-shell-root .idea-work-toggle[data-open] .idea-work-toggle-icon { transform: rotate(90deg); }
-#idea-shell-root .idea-flip-x { display: inline-flex; transform: rotate(180deg); }
 
 #idea-shell-root .idea-session-tabs {
   display: flex; align-items: center; gap: 2px; min-width: 0; flex: 0 1 auto;
@@ -4589,7 +4738,8 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           },
         }
 
-        // Replace the navigation controller's file entry point. Other kinds
+        // Replace the navigation controller's file entry point. Session file
+        // links and edited-file review cards both reach it; other kinds
         // (browser, guide, terminal) still travel through the shipped column.
         // This plugin owns the layout service the sidebar and workspace need,
         // so those services must be awaited lazily: injecting them up front
@@ -4613,6 +4763,19 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                   return
                 }
               }
+              if (previewAddressChanges(address)) {
+                const args = arguments
+                const params = options && options.params
+                const index = params && Number.isSafeInteger(params.index) && params.index >= 0
+                  ? params.index
+                  : 0
+                const openInSidebar = () => original.apply(service, args)
+                previewChangesTarget(address, index).then((entry) => {
+                  if (entry) centerPreview.offer(entry)
+                  else openInSidebar()
+                }, openInSidebar)
+                return
+              }
               return original.apply(this, arguments)
             }
             service.openResource = intercepted
@@ -4635,25 +4798,6 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             openWorkspaceSession = null
             startWorkspaceSession = null
           }, 'idea-shell: uiWorkspace navigation')
-        })
-
-        // The tab markers come from uiSession.sessionStatus (running /
-        // completionUnread). The service arrives after activation, so the
-        // shell subscribes to this holder instead of capturing it at render.
-        const tabsServices = { status: null, listeners: new Set() }
-        const publishTabsServices = () => {
-          for (const listener of [...tabsServices.listeners]) {
-            try { listener() } catch (cause) { console.error('[idea-shell] tab service listener failed', cause) }
-          }
-        }
-        ctx.inject(['uiSession'], (scope) => {
-          const service = scope.uiSession
-          if (service && service.sessionStatus) tabsServices.status = service.sessionStatus
-          scope.effect(() => () => {
-            tabsServices.status = null
-            publishTabsServices()
-          }, 'idea-shell: uiSession status')
-          publishTabsServices()
         })
 
         // ── theme presenter (ui-layout used to own this; without it the token
@@ -5027,6 +5171,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const [treeHidden, setTreeHidden] = useState(Boolean(initial?.treeHidden))
           const [rightWidth, setRightWidth] = useState(() => clamp(initial?.right ?? RIGHT_DEFAULT, RIGHT_MIN, RIGHT_MAX))
           const [rightHidden, setRightHidden] = useState(Boolean(initial?.rightHidden))
+          const toggleRight = useCallback(() => setRightHidden((value) => !value), [])
           const [workHeight, setWorkHeight] = useState(() => (
             Number.isFinite(initial?.work)
               ? initial.work
@@ -5048,6 +5193,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           })
           const [gitNonce, setGitNonce] = useState(0)
           const [historyNonce, setHistoryNonce] = useState(0)
+          const [revealNonce, setRevealNonce] = useState(0)
           const [diffTarget, setDiffTarget] = useState(null)
           const [commitView, setCommitView] = useState(null)
           const dirtyRef = useRef(false)
@@ -5059,6 +5205,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setView(next)
             savePreference(EXPLORER_VIEW_KEY, next)
           }, [])
+          const bumpReveal = useCallback(() => setRevealNonce((value) => value + 1), [])
 
           useEffect(() => () => {
             if (noticeTimer.current) window.clearTimeout(noticeTimer.current)
@@ -5100,11 +5247,23 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setNodeMenu({ left, top, path: absolute, root: root || cwd })
           }
 
-          const showNotice = (text, duration = 1600) => {
+          const showNotice = useCallback((text, duration = 1600) => {
             setNotice(text)
             if (noticeTimer.current) window.clearTimeout(noticeTimer.current)
             noticeTimer.current = window.setTimeout(() => setNotice(''), duration)
-          }
+          }, [])
+
+          const revealPath = useCallback((target, explicit) => {
+            if (!target) return
+            changeView('files')
+            if (relativeTreePath(cwd, target) == null) {
+              if (explicit) showNotice(COPY.revealOutside, 2800)
+              return
+            }
+            bumpReveal()
+          }, [cwd, changeView, bumpReveal, showNotice])
+          const revealSelected = useCallback(() => revealPath(selected, true), [selected, revealPath])
+          const treeSelected = useMemo(() => relativeTreePath(cwd, selected), [cwd, selected])
 
           const writeClipboard = async (text) => {
             try {
@@ -5172,12 +5331,12 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (incomingPreview.sessionId !== sessionId) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
-            changeView('files')
             setCommitView(null)
             setTabs((previous) => mountTab(previous, incomingPreview.path, true))
             setSelected(incomingPreview.path)
+            revealPath(incomingPreview.path, false)
             try { layout.closeRightbar() } catch {}
-          }, [incomingPreview, sessionId, changeView])
+          }, [incomingPreview, sessionId, revealPath])
 
           const switchSession = useCallback((nextId) => {
             if (!nextId || nextId === sessionId) return
@@ -5207,15 +5366,6 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!id || id !== sessionId) return
             if (neighbourId && neighbourId !== id) switchSession(neighbourId)
           }, [sessionId, switchSession])
-
-          // Re-render when the uiSession status store shows up after mount.
-          const [, setTabsServiceRevision] = useState(0)
-          useEffect(() => {
-            const bump = () => setTabsServiceRevision((value) => value + 1)
-            tabsServices.listeners.add(bump)
-            bump()
-            return () => { tabsServices.listeners.delete(bump) }
-          }, [])
 
           useEffect(() => {
             saveLayout({ left, treeHidden, right: rightWidth, rightHidden, work: workHeight, workHidden })
@@ -5272,36 +5422,39 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setCommitView(null)
             if (next === selected) {
               // Still honour the request when the file is already open.
-              changeView('files')
               if (pin) setTabs((previous) => mountTab(previous, next, true))
               if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
+              revealPath(next, false)
               return
             }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
-            changeView('files')
             dirtyRef.current = false
             setTabs((previous) => mountTab(previous, next, pin))
             setSelected(next)
             if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
-          }, [selected, changeView])
+            revealPath(next, false)
+          }, [selected, revealPath])
 
           /** Activation from the strip itself: switches without adding a tab. */
           const activateTab = useCallback((next, options) => {
             if (!next) return
             if (options && options.pin) setTabs((previous) => mountTab(previous, next, true))
-            if (next === selected) return
+            if (next === selected) {
+              revealPath(next, false)
+              return
+            }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
             setCommitView(null)
             setSelected(next)
-          }, [selected])
+            revealPath(next, false)
+          }, [selected, revealPath])
 
           /** Open one changed file of a historical commit in the center pane. */
           const openCommitFile = useCallback((target) => {
             if (!target || !target.path || !target.rev) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
-            changeView('files')
             setTabs((previous) => mountTab(previous, target.path, true))
             setSelected(target.path)
             setCommitView({
@@ -5311,7 +5464,8 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               subject: target.subject || '',
               nonce: Date.now(),
             })
-          }, [changeView])
+            revealPath(target.path, false)
+          }, [revealPath])
 
           const closeTab = useCallback((target) => {
             const index = tabs.findIndex((tab) => tab.path === target)
@@ -5407,7 +5561,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 onClick: () => {
                   if (view === 'git') setGitNonce((value) => value + 1)
                   else if (view === 'history') setHistoryNonce((value) => value + 1)
-                  else tree.refresh(sessionId, ROOT)
+                  else tree.refresh(sessionId, cwd, ROOT)
                 },
               }, h(Icon, { name: 'refresh' })),
               h('button', {
@@ -5434,12 +5588,14 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                   ? h('div', { className: 'idea-note' }, COPY.noWorkspace)
                   : h('div', { className: 'idea-tree', role: 'tree' },
                     h(TreeList, {
+                      key: 'tree:' + cwd,
                       store: tree,
                       sessionId,
                       cwd,
                       path: ROOT,
                       depth: 0,
-                      selected,
+                      selected: treeSelected,
+                      revealNonce,
                       onOpen: openFile,
                       onNodeMenu: openNodeMenu,
                     }),
@@ -5493,12 +5649,20 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 fontOffset,
                 onFontOffsetChange: changeFontOffset,
                 diffHint: diffTarget && diffTarget.path === selected ? diffTarget.nonce : 0,
+                rightHidden,
+                onToggleRight: toggleRight,
+                onReveal: revealSelected,
                 onSaved: () => {
                   setGitNonce((value) => value + 1)
                   setHistoryNonce((value) => value + 1)
                 },
               })
-              : h(EmptyPane, { treeHidden, onExpandTree: () => setTreeHidden(false) }),
+              : h(EmptyPane, {
+                treeHidden,
+                onExpandTree: () => setTreeHidden(false),
+                rightHidden,
+                onToggleRight: toggleRight,
+              }),
             rightbar,
           )
 
@@ -5532,10 +5696,10 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 h('span', null, COPY.workspace)),
                 h(SessionTabs, {
                   useSessions: sessionsHook,
+                  useSessionStatus: props.useSessionStatus,
                   activeId: sessionId,
                   onSwitch: switchSession,
                   onRemoved: hideSessionTab,
-                  statusStore: tabsServices.status,
                 }),
                 h('button', {
                   type: 'button',
@@ -5560,8 +5724,10 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                   className: 'idea-btn idea-iconbtn',
                   title: COPY.collapseRight,
                   'aria-label': COPY.collapseRight,
-                  onClick: () => setRightHidden(true),
-                }, h(Icon, { name: 'chevron' })),
+                  'aria-expanded': 'true',
+                  'data-right-toggle': 'dock',
+                  onClick: toggleRight,
+                }, h(Icon, { name: 'panelRight' })),
               ),
               h('div', { className: 'idea-dock-conversation' }, conversation),
               running
@@ -5586,8 +5752,10 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                   className: 'idea-btn idea-iconbtn',
                   title: COPY.expandRight + (running ? ' · ' + COPY.tabRunning : ''),
                   'aria-label': COPY.expandRight,
-                  onClick: () => setRightHidden(false),
-                }, h('span', { className: 'idea-flip-x' }, h(Icon, { name: 'chevron' }))),
+                  'aria-expanded': 'false',
+                  'data-right-toggle': 'rail',
+                  onClick: toggleRight,
+                }, h(Icon, { name: 'panelRight' })),
                 running ? h('span', { className: 'idea-rightrail-dot', 'aria-hidden': 'true' }) : null,
               )
               : null,
