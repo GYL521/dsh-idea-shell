@@ -134,6 +134,13 @@ window.__ModuleLoader__.load({
       revealedFile: '已打开所在目录',
       revealFailed: '无法打开资源管理器',
       revealOutside: '文件不在当前工作区，无法在资源管理器中定位',
+      deleteFile: '删除文件',
+      deleteFileConfirm: '将永久删除文件「{path}」，磁盘上的内容会被移除。',
+      deleteFileOpen: '该文件当前已打开，删除后会关闭对应标签。',
+      deleteFileUnsaved: '该文件在编辑器中还有未保存的修改，删除后这些修改也会丢失。',
+      deleteFileConfirmSuffix: '此操作不可撤销。确定继续吗？',
+      deletedFile: '已删除',
+      deleteFailed: '删除失败',
       chars: '字符',
       line: '行',
       col: '列',
@@ -1180,6 +1187,26 @@ window.__ModuleLoader__.load({
       if (!response.ok || !payload || payload.ok !== true) {
         const message = payload && payload.error && payload.error.message
         throw new Error(message || '打开资源管理器失败 (HTTP ' + response.status + ')')
+      }
+      return payload.value ?? null
+    }
+
+    /** Permanently deletes one workspace file through the Host delete route. */
+    async function deleteWorkspaceFile(root, path) {
+      const response = await fetch(apiUrl('delete'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root, path }),
+      })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        payload = null
+      }
+      if (!response.ok || !payload || payload.ok !== true) {
+        const message = payload && payload.error && payload.error.message
+        throw new Error(message || (COPY.deleteFailed + ' (HTTP ' + response.status + ')'))
       }
       return payload.value ?? null
     }
@@ -4812,6 +4839,7 @@ window.__ModuleLoader__.load({
   cursor: default; opacity: .4;
 }
 #idea-shell-root .idea-node-menu-row:disabled:hover { background: transparent; }
+#idea-shell-root .idea-node-menu-row.idea-node-menu-danger { color: #c94a42; }
 #idea-shell-root .idea-copy-toast {
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
   z-index: 2147482600; padding: 7px 12px; border-radius: 8px;
@@ -5774,7 +5802,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             event.stopPropagation()
             const width = 260
             const relative = options && typeof options.relative === 'string' ? options.relative : ''
-            const height = relative ? 108 : 76
+            const height = relative ? 144 : 76
             const left = Math.max(4, Math.min(event.clientX, (window.innerWidth || 1200) - width - 8))
             const top = Math.max(4, Math.min(event.clientY, (window.innerHeight || 800) - height - 8))
             setNodeMenu({ left, top, path: absolute, root: root || cwd, relative })
@@ -5874,6 +5902,51 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               const detail = cause instanceof Error && cause.message ? '：' + cause.message : ''
               showNotice(COPY.revealFailed + detail, 6000)
             }
+          }
+
+          const deleteNodePath = async () => {
+            if (!nodeMenu || !nodeMenu.relative) return
+            const root = nodeMenu.root || cwd
+            const relative = nodeMenu.relative
+            const tabPath = previewAbsolutePath(root, relative)
+            setNodeMenu(null)
+            if (!tabPath) return
+            const openTab = tabsRef.current.some((tab) => tab.path === tabPath)
+            const affectsSelected = selectedRef.current === tabPath
+            let message = COPY.deleteFileConfirm.replace('{path}', relative)
+            if (openTab) message += '\n\n' + COPY.deleteFileOpen
+            if (affectsSelected && dirtyRef.current) message += '\n\n' + COPY.deleteFileUnsaved
+            message += '\n\n' + COPY.deleteFileConfirmSuffix
+            if (!window.confirm(message)) return
+            try {
+              await deleteWorkspaceFile(root, relative)
+            } catch (cause) {
+              console.error('[idea-shell] delete file failed', cause)
+              const detail = cause instanceof Error && cause.message ? '：' + cause.message : ''
+              showNotice(COPY.deleteFailed + detail, 6000)
+              return
+            }
+            const latestTabs = tabsRef.current
+            const latestSelected = selectedRef.current
+            const index = latestTabs.findIndex((tab) => tab.path === tabPath)
+            if (index >= 0) {
+              const rest = latestTabs.filter((tab) => tab.path !== tabPath)
+              setTabs(rest)
+              if (latestSelected === tabPath) {
+                const neighbour = rest[index] || rest[index - 1] || null
+                setSelected(neighbour ? neighbour.path : null)
+                setCommitView(null)
+                dirtyRef.current = false
+              }
+            } else if (latestSelected === tabPath) {
+              // Keep the editor consistent even if a stale selection has no tab.
+              setSelected(null)
+              setCommitView(null)
+              dirtyRef.current = false
+            }
+            setGitNonce((value) => value + 1)
+            tree.refreshVisible(sessionId, cwd)
+            showNotice(COPY.deletedFile + '：' + relative, 2200)
           }
 
           // A file link clicked in the conversation is offered by the
@@ -6496,7 +6569,13 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 type: 'button',
                 role: 'menuitem',
                 onClick: copyNodePath,
-              }, COPY.copyPath))
+              }, COPY.copyPath),
+              nodeMenu.relative ? h('button', {
+                className: 'idea-node-menu-row idea-node-menu-danger',
+                type: 'button',
+                role: 'menuitem',
+                onClick: deleteNodePath,
+              }, COPY.deleteFile) : null)
               : null,
             notice
               ? h('div', { className: 'idea-copy-toast', role: 'status' }, notice)

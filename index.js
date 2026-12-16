@@ -7,6 +7,7 @@
  * route of its own:
  *
  *   POST /idea-shell/api/write   { root, path, content } -> { ok: true, value: { bytes } }
+ *   POST /idea-shell/api/delete  { root, path } -> { ok: true, value: { deleted: true, path } }
  *
  * The preview tab also offers "open in file manager", which needs the desktop
  * process rather than the browser sandbox:
@@ -1031,6 +1032,62 @@ export function apply(ctx) {
             return
           }
           writeJson(res, 200, { ok: true, value: { revealed: true } })
+          return
+        }
+        if (method === 'delete') {
+          if (req.method !== 'POST') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          let payload
+          try {
+            payload = JSON.parse(await readBody(req))
+          } catch (cause) {
+            failure(res, 400, 'bad-request', cause instanceof Error ? cause.message : 'invalid body')
+            return
+          }
+          const root = typeof payload?.root === 'string' ? payload.root : ''
+          const path = typeof payload?.path === 'string' ? payload.path : ''
+          if (root === '' || path === '' || path.includes('\0')) {
+            failure(res, 400, 'bad-request', 'root and path are required')
+            return
+          }
+          const workspace = await readWorkspaceRoot(root)
+          if (workspace.error) {
+            const [code, message, status] = workspace.error
+            failure(res, status, code, message)
+            return
+          }
+          const rootPath = workspace.rootPath
+          const target = resolve(rootPath, path)
+          if (!inside(rootPath, target) || target === rootPath) {
+            failure(res, 403, 'outside-workspace', 'refusing to delete outside the workspace')
+            return
+          }
+          let info
+          try {
+            info = await fsp.lstat(target)
+          } catch (cause) {
+            const missing = cause && cause.code === 'ENOENT'
+            failure(
+              res,
+              missing ? 404 : 500,
+              missing ? 'not-found' : 'delete-failed',
+              cause instanceof Error ? cause.message : String(cause),
+            )
+            return
+          }
+          if (info.isDirectory()) {
+            failure(res, 400, 'not-a-file', 'refusing to delete a directory')
+            return
+          }
+          try {
+            await fsp.unlink(target)
+          } catch (cause) {
+            failure(res, 500, 'delete-failed', cause instanceof Error ? cause.message : String(cause))
+            return
+          }
+          writeJson(res, 200, { ok: true, value: { deleted: true, path } })
           return
         }
         if (method !== 'write') {
