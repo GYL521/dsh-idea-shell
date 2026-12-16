@@ -126,6 +126,8 @@ window.__ModuleLoader__.load({
       copy: '复制代码',
       copyPath: '复制绝对路径',
       copiedPath: '已复制绝对路径',
+      copyRelativePath: '复制相对路径',
+      copiedRelativePath: '已复制相对路径',
       revealFile: '文件资源管理器打开',
       revealingFile: '正在打开资源管理器…',
       revealedFile: '已打开所在目录',
@@ -1364,7 +1366,12 @@ window.__ModuleLoader__.load({
 
     /** Joins the session workspace directory and a tree-relative path. */
     function absolutePath(cwd, path) {
-      const relative = String(path || '').replace(/^\/+/, '')
+      const raw = String(path || '')
+      if (/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(raw)) {
+        const windows = /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\')
+        return windows ? raw.replace(/\//g, '\\') : raw
+      }
+      const relative = raw.replace(/^\/+/, '')
       const rawBase = String(cwd || '').replace(/[\\/]+$/, '')
       if (!rawBase) return relative
       const windows = /^[A-Za-z]:[\\/]/.test(rawBase) || rawBase.includes('\\')
@@ -1452,7 +1459,7 @@ window.__ModuleLoader__.load({
     }
 
     function TreeNode(props) {
-      const { store, sessionId, cwd, entry, path, depth, selected, revealNonce, onOpen, onNodeMenu } = props
+      const { store, sessionId, cwd, entry, path, depth, selected, revealNonce, onOpen, onNodeMenu, onCopyRelativePath } = props
       const isDir = entry.type === 'directory'
       const openKey = treeExpansionKey(cwd, path)
       const [open, setOpen] = useState(() => expandedTreeDirs.has(openKey))
@@ -1463,10 +1470,21 @@ window.__ModuleLoader__.load({
       // a double click pins it so a later preview cannot take its place.
       const onClick = () => {
         if (isDir) setOpen((value) => !value)
-        else onOpen(path, { pin: false })
+        else {
+          if (rowRef.current) rowRef.current.focus()
+          onOpen(path, { pin: false })
+        }
       }
       const onDoubleClick = () => {
         if (!isDir) onOpen(path, { pin: true })
+      }
+      const onKeyDown = (event) => {
+        if (isDir || !onCopyRelativePath) return
+        if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return
+        if (String(event.key).toLowerCase() !== 'c') return
+        event.preventDefault()
+        event.stopPropagation()
+        onCopyRelativePath(path)
       }
       // Follow the active preview file by opening its ancestor directories.
       // The effect reacts to selection changes only, so a directory the user
@@ -1493,10 +1511,12 @@ window.__ModuleLoader__.load({
           'data-selected': isSelected ? '' : undefined,
           role: 'treeitem',
           title: path,
+          tabIndex: isDir ? undefined : -1,
           onClick,
           onDoubleClick,
+          onKeyDown,
           onContextMenu: onNodeMenu
-            ? (event) => onNodeMenu(event, absolutePath(cwd, path), cwd)
+            ? (event) => onNodeMenu(event, absolutePath(cwd, path), cwd, { relative: isDir ? null : path })
             : undefined,
         },
           h('span', { className: 'idea-caret', 'data-open': isDir && open ? '' : undefined },
@@ -1509,14 +1529,14 @@ window.__ModuleLoader__.load({
         ),
         isDir && open
           ? h(TreeList, {
-            store, sessionId, cwd, path, depth: depth + 1, selected, onOpen, onNodeMenu,
+            store, sessionId, cwd, path, depth: depth + 1, selected, onOpen, onNodeMenu, onCopyRelativePath,
           })
           : null,
       )
     }
 
     function TreeList(props) {
-      const { store, sessionId, cwd, path, depth, selected, revealNonce, onOpen, onNodeMenu } = props
+      const { store, sessionId, cwd, path, depth, selected, revealNonce, onOpen, onNodeMenu, onCopyRelativePath } = props
       const record = useTreeRecord(store, sessionId, cwd, path)
       if (record.status === 'loading' && record.entries.length === 0) {
         return h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.loading)
@@ -1540,6 +1560,7 @@ window.__ModuleLoader__.load({
           revealNonce,
           onOpen,
           onNodeMenu,
+          onCopyRelativePath,
         })),
         record.truncated
           ? h('div', { className: 'idea-note', style: { paddingLeft: 8 + depth * 12 } }, COPY.truncated)
@@ -3248,8 +3269,9 @@ window.__ModuleLoader__.load({
 
       const lineCount = useMemo(() => (draft === '' ? 0 : draft.split('\n').length), [draft])
       const charCount = draft.length
-      const name = path.split('/').pop()
-      const dir = path.split('/').slice(0, -1).join('/')
+      const displayPath = relativeTreePath(cwd, path) || path
+      const name = displayPath.split('/').pop()
+      const dir = displayPath.split('/').slice(0, -1).join('/')
 
       const matches = useMemo(
         () => findMatches(draft, findQuery, findCase),
@@ -3552,7 +3574,7 @@ window.__ModuleLoader__.load({
 
       const statusbar = !inCommit && ready
         ? h(StatusBar, {
-          path,
+          path: displayPath,
           kind,
           draft,
           lineCount,
@@ -3620,23 +3642,28 @@ window.__ModuleLoader__.load({
     }
 
     /** Adds or promotes an open-file tab; a preview tab is single and replaceable. */
-    function mountTab(tabs, path, pin) {
+    function mountTab(tabs, path, pin, root, sessionId) {
       const index = tabs.findIndex((tab) => tab.path === path)
       if (index >= 0) {
         if (!pin || !tabs[index].preview) return tabs
         const copy = tabs.slice()
-        copy[index] = { path, preview: false }
+        copy[index] = {
+          ...tabs[index],
+          preview: false,
+          root: tabs[index].root ?? root,
+          sessionId: tabs[index].sessionId ?? sessionId,
+        }
         return copy
       }
       if (!pin) {
         const preview = tabs.findIndex((tab) => tab.preview)
         if (preview >= 0) {
           const copy = tabs.slice()
-          copy[preview] = { path, preview: true }
+          copy[preview] = { path, preview: true, root, sessionId }
           return copy
         }
       }
-      return [...tabs, { path, preview: !pin }]
+      return [...tabs, { path, preview: !pin, root, sessionId }]
     }
 
     /** The open-file strip above the editor: activate, close, drag to reorder. */
@@ -3709,7 +3736,7 @@ window.__ModuleLoader__.load({
               onClick: () => onActivate(tab.path),
               onDoubleClick: () => onActivate(tab.path, { pin: true }),
               onContextMenu: onNodeMenu
-                ? (event) => onNodeMenu(event, absolutePath(cwd, tab.path), cwd)
+                ? (event) => onNodeMenu(event, absolutePath(tab.root || cwd, tab.path), tab.root || cwd)
                 : undefined,
             }, name),
             h('button', {
@@ -4204,6 +4231,10 @@ window.__ModuleLoader__.load({
   cursor: pointer; white-space: nowrap; overflow: hidden; user-select: none;
 }
 #idea-shell-root .idea-row:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+#idea-shell-root .idea-row:focus {
+  outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary, #b0742a) 64%, transparent);
+  outline-offset: -2px;
+}
 #idea-shell-root .idea-row[data-selected] {
   background: color-mix(in srgb, #b0742a 22%, transparent);
 }
@@ -5487,14 +5518,15 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }
           }, [nodeMenu])
 
-          const openNodeMenu = (event, absolute, root) => {
+          const openNodeMenu = (event, absolute, root, options) => {
             event.preventDefault()
             event.stopPropagation()
             const width = 260
-            const height = 74
+            const relative = options && typeof options.relative === 'string' ? options.relative : ''
+            const height = relative ? 108 : 76
             const left = Math.max(4, Math.min(event.clientX, (window.innerWidth || 1200) - width - 8))
             const top = Math.max(4, Math.min(event.clientY, (window.innerHeight || 800) - height - 8))
-            setNodeMenu({ left, top, path: absolute, root: root || cwd })
+            setNodeMenu({ left, top, path: absolute, root: root || cwd, relative })
           }
 
           const showNotice = useCallback((text, duration = 1600) => {
@@ -5512,7 +5544,18 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }
             bumpReveal()
           }, [cwd, changeView, bumpReveal, showNotice])
-          const revealSelected = useCallback(() => revealPath(selected, true), [selected, revealPath])
+          const activeTab = useMemo(
+            () => tabs.find((tab) => tab.path === selected) || null,
+            [tabs, selected],
+          )
+          const activeRoot = activeTab?.root || cwd
+          const activeSessionId = activeTab?.sessionId || sessionId
+          const revealSelected = useCallback(() => {
+            if (!selected) return
+            if (activeTab && activeTab.root && cwd
+              && previewAbsolutePath('', activeTab.root) !== previewAbsolutePath('', cwd)) return
+            revealPath(selected, true)
+          }, [selected, activeTab, cwd, revealPath])
           const treeSelected = useMemo(() => relativeTreePath(cwd, selected), [cwd, selected])
 
           const writeClipboard = async (text) => {
@@ -5549,6 +5592,23 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }
           }
 
+          const copyRelativePath = async (relative) => {
+            if (!relative) return
+            try {
+              await writeClipboard(relative)
+              showNotice(COPY.copiedRelativePath + '：' + relative, 2000)
+            } catch (cause) {
+              console.error('[idea-shell] copy relative path failed', cause)
+            }
+          }
+
+          const copyRelativeNodePath = async () => {
+            if (!nodeMenu || !nodeMenu.relative) return
+            const relative = nodeMenu.relative
+            setNodeMenu(null)
+            await copyRelativePath(relative)
+          }
+
           const revealNodePath = async () => {
             if (!nodeMenu) return
             const target = nodeMenu.path
@@ -5583,11 +5643,13 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             dirtyRef.current = false
             setCommitView(null)
             setPreviewHidden(false)
-            setTabs((previous) => mountTab(previous, incomingPreview.path, true))
-            setSelected(incomingPreview.path)
-            revealPath(incomingPreview.path, false)
+            const target = previewAbsolutePath(cwd, incomingPreview.path)
+            if (!target) return
+            setTabs((previous) => mountTab(previous, target, true, cwd, sessionId))
+            setSelected(target)
+            revealPath(target, false)
             try { layout.closeRightbar() } catch {}
-          }, [incomingPreview, sessionId, revealPath])
+          }, [incomingPreview, sessionId, cwd, revealPath])
 
           const switchSession = useCallback((nextId) => {
             if (!nextId || nextId === sessionId) return
@@ -5629,12 +5691,6 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               workHidden,
             })
           }, [left, treeHidden, rightWidth, rightHidden, previewHidden, workHeight, workHidden])
-
-          // Switching conversations keeps the files that are open: the strip
-          // belongs to the editor, not to one conversation's address.
-          useEffect(() => {
-            dirtyRef.current = false
-          }, [sessionId])
 
           const onLeftStart = useCallback(() => left, [left])
           const onLeftMove = useCallback((start, dx) => {
@@ -5678,28 +5734,42 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!next) return
             const wantsDiff = Boolean(options && options.diff)
             const pin = Boolean(options && options.pin)
+            const ownerRoot = (options && options.root) || cwd
+            const ownerSession = (options && options.sessionId) || sessionId
+            const target = previewAbsolutePath(ownerRoot, next)
+            if (!target) return
             setCommitView(null)
-            if (next === selected) {
+            if (target === selected) {
               // Still honour the request when the file is already open.
               setPreviewHidden(false)
-              if (pin) setTabs((previous) => mountTab(previous, next, true))
-              if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
-              revealPath(next, false)
+              if (pin) setTabs((previous) => mountTab(previous, target, true, ownerRoot, ownerSession))
+              if (wantsDiff) setDiffTarget({ path: target, nonce: Date.now() })
+              revealPath(target, false)
               return
             }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
             setPreviewHidden(false)
-            setTabs((previous) => mountTab(previous, next, pin))
-            setSelected(next)
-            if (wantsDiff) setDiffTarget({ path: next, nonce: Date.now() })
-            revealPath(next, false)
-          }, [selected, revealPath])
+            setTabs((previous) => mountTab(previous, target, pin, ownerRoot, ownerSession))
+            setSelected(target)
+            if (wantsDiff) setDiffTarget({ path: target, nonce: Date.now() })
+            revealPath(target, false)
+          }, [selected, revealPath, cwd, sessionId])
+
+          const openLinkedFile = useCallback((next) => openFile(next, {
+            root: activeRoot,
+            sessionId: activeSessionId,
+          }), [openFile, activeRoot, activeSessionId])
 
           /** Activation from the strip itself: switches without adding a tab. */
           const activateTab = useCallback((next, options) => {
             if (!next) return
-            if (options && options.pin) setTabs((previous) => mountTab(previous, next, true))
+            if (options && options.pin) {
+              setTabs((previous) => {
+                const tab = previous.find((item) => item.path === next)
+                return mountTab(previous, next, true, tab?.root || cwd, tab?.sessionId || sessionId)
+              })
+            }
             if (next === selected) {
               setPreviewHidden(false)
               revealPath(next, false)
@@ -5711,25 +5781,27 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setCommitView(null)
             setSelected(next)
             revealPath(next, false)
-          }, [selected, revealPath])
+          }, [selected, revealPath, cwd, sessionId])
 
           /** Open one changed file of a historical commit in the center pane. */
           const openCommitFile = useCallback((target) => {
             if (!target || !target.path || !target.rev) return
+            const commitPath = previewAbsolutePath(cwd, target.path)
+            if (!commitPath) return
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
             dirtyRef.current = false
             setPreviewHidden(false)
-            setTabs((previous) => mountTab(previous, target.path, true))
-            setSelected(target.path)
+            setTabs((previous) => mountTab(previous, commitPath, true, cwd, sessionId))
+            setSelected(commitPath)
             setCommitView({
               rev: target.rev,
               shortHash: target.shortHash || String(target.rev).slice(0, 7),
-              path: target.path,
+              path: commitPath,
               subject: target.subject || '',
               nonce: Date.now(),
             })
-            revealPath(target.path, false)
-          }, [revealPath])
+            revealPath(commitPath, false)
+          }, [revealPath, cwd, sessionId])
 
           const closeTab = useCallback((target) => {
             const index = tabs.findIndex((tab) => tab.path === target)
@@ -5862,6 +5934,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                       revealNonce,
                       onOpen: openFile,
                       onNodeMenu: openNodeMenu,
+                      onCopyRelativePath: copyRelativePath,
                     }),
                   ),
           )
@@ -5888,24 +5961,24 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             h(FileTabs, {
               tabs,
               activeId: selected,
-              cwd,
+              cwd: activeRoot,
               onActivate: activateTab,
               onClose: closeTab,
               onMove: moveTab,
               onNodeMenu: openNodeMenu,
             }),
-            selected && sessionId && cwd
+            selected && activeSessionId && activeRoot
               ? h(FileWorkspace, {
-                key: sessionId + ':' + selected + ':' + (commitView && commitView.path === selected ? commitView.rev : ''),
+                key: activeSessionId + ':' + selected + ':' + (commitView && commitView.path === selected ? commitView.rev : ''),
                 remote,
-                sessionId,
-                cwd,
+                sessionId: activeSessionId,
+                cwd: activeRoot,
                 path: selected,
                 commit: commitView && commitView.path === selected ? commitView : null,
                 treeHidden,
                 onExpandTree: () => setTreeHidden(false),
                 onClose: closeFile,
-                onOpenFile: openFile,
+                onOpenFile: openLinkedFile,
                 onDirtyChange: markDirty,
                 mdMode,
                 onMdModeChange: changeMdMode,
@@ -6086,6 +6159,12 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 role: 'menu',
                 style: { left: nodeMenu.left, top: nodeMenu.top },
               },
+              nodeMenu.relative ? h('button', {
+                className: 'idea-node-menu-row',
+                type: 'button',
+                role: 'menuitem',
+                onClick: copyRelativeNodePath,
+              }, COPY.copyRelativePath) : null,
               h('button', {
                 className: 'idea-node-menu-row',
                 type: 'button',
