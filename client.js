@@ -61,6 +61,7 @@ window.__ModuleLoader__.load({
     const HIGHLIGHT_MAX_CHARS = 300_000
 
     const ROOT = '.'
+    const TREE_POLL_MS = 2000
 
     const COPY = {
       files: '资源管理器',
@@ -1304,6 +1305,8 @@ window.__ModuleLoader__.load({
     function createTreeStore(remote) {
       const cache = new Map()
       const listeners = new Set()
+      const generations = new Map()
+      const syncing = new Set()
       const empty = { status: 'idle', entries: [], truncated: false, error: null }
 
       const notify = () => {
@@ -1316,38 +1319,88 @@ window.__ModuleLoader__.load({
       }
 
       const keyOf = (cwd, path) => cwd + '\u0000' + path
+      const generationOf = (key) => generations.get(key) || 0
+      const bumpGeneration = (key) => {
+        const next = generationOf(key) + 1
+        generations.set(key, next)
+        return next
+      }
 
       const set = (key, record) => {
         cache.set(key, record)
         notify()
       }
 
+      const sortEntries = (entries) => [...entries].sort((a, b) => {
+        const ad = a.type === 'directory' ? 0 : 1
+        const bd = b.type === 'directory' ? 0 : 1
+        if (ad !== bd) return ad - bd
+        return String(a.name).localeCompare(String(b.name), undefined, { numeric: true })
+      })
+
+      const listingSignature = (entries, truncated) => JSON.stringify([
+        Boolean(truncated),
+        entries.map((entry) => [String(entry.type), String(entry.name)]),
+      ])
+
       const load = async (sessionId, cwd, path) => {
         if (!sessionId || !cwd) return
         const key = keyOf(cwd, path)
         const current = cache.get(key)
         if (current && (current.status === 'loading' || current.status === 'ready')) return
+        const requestGeneration = bumpGeneration(key)
         set(key, { status: 'loading', entries: current?.entries ?? [], truncated: false, error: null })
         let result
         try {
           result = await remote.workspaceFiles.list(sessionId, path)
         } catch (cause) {
+          if (generationOf(key) !== requestGeneration) return
           set(key, { status: 'error', entries: [], truncated: false, error: { message: String(cause?.message ?? cause) } })
           return
         }
+        if (generationOf(key) !== requestGeneration) return
         if (!result || result.ok !== true) {
           set(key, { status: 'error', entries: [], truncated: false, error: result?.error ?? null })
           return
         }
         const listing = result.value ?? {}
-        const entries = Array.isArray(listing.entries) ? [...listing.entries] : []
-        entries.sort((a, b) => {
-          const ad = a.type === 'directory' ? 0 : 1
-          const bd = b.type === 'directory' ? 0 : 1
-          if (ad !== bd) return ad - bd
-          return String(a.name).localeCompare(String(b.name), undefined, { numeric: true })
-        })
+        const entries = sortEntries(Array.isArray(listing.entries) ? listing.entries : [])
         set(key, { status: 'ready', entries, truncated: Boolean(listing.truncated), error: null })
+      }
+
+      /**
+       * Rechecks one already-loaded directory without entering the loading
+       * state. Unchanged listings do not notify, and background failures keep
+       * the last good snapshot visible.
+       */
+      const sync = async (sessionId, cwd, path) => {
+        if (!sessionId || !cwd) return false
+        const key = keyOf(cwd, path)
+        const current = cache.get(key)
+        if (!current || current.status === 'loading' || syncing.has(key)) return false
+        const requestGeneration = generationOf(key)
+        syncing.add(key)
+        try {
+          let result
+          try {
+            result = await remote.workspaceFiles.list(sessionId, path)
+          } catch {
+            return false
+          }
+          if (generationOf(key) !== requestGeneration) return false
+          if (!result || result.ok !== true) return false
+          const listing = result.value ?? {}
+          const entries = sortEntries(Array.isArray(listing.entries) ? listing.entries : [])
+          const truncated = Boolean(listing.truncated)
+          if (current.status === 'ready'
+            && listingSignature(current.entries, current.truncated) === listingSignature(entries, truncated)) {
+            return false
+          }
+          set(key, { status: 'ready', entries, truncated, error: null })
+          return true
+        } finally {
+          syncing.delete(key)
+        }
       }
 
       const refresh = (sessionId, cwd, path) => {
@@ -1359,7 +1412,35 @@ window.__ModuleLoader__.load({
 
       const get = (cwd, path) => cache.get(keyOf(cwd, path)) ?? empty
 
-      return { subscribe, load, refresh, get }
+      const visibleTargets = (cwd) => {
+        const paths = []
+        const visit = (path) => {
+          paths.push(path)
+          const record = cache.get(keyOf(cwd, path))
+          if (!record) return
+          for (const entry of record.entries) {
+            if (entry.type !== 'directory') continue
+            const child = childPath(path, String(entry.name))
+            if (expandedTreeDirs.has(treeExpansionKey(cwd, child))) visit(child)
+          }
+        }
+        if (cwd) visit(ROOT)
+        return paths
+      }
+
+      const refreshVisible = (sessionId, cwd) => {
+        if (!sessionId || !cwd) return
+        for (const path of visibleTargets(cwd)) refresh(sessionId, cwd, path)
+      }
+
+      const syncVisible = async (sessionId, cwd) => {
+        if (!sessionId || !cwd) return
+        for (const path of visibleTargets(cwd)) {
+          await sync(sessionId, cwd, path)
+        }
+      }
+
+      return { subscribe, load, refresh, sync, get, refreshVisible, syncVisible }
     }
 
     /** Subscribes one tree row to its directory listing. */
@@ -1480,14 +1561,14 @@ window.__ModuleLoader__.load({
       const rowRef = useRef(null)
       const isSelected = !isDir && selected === path
       const indent = 8 + depth * 12
-      // A single click previews the file (the preview tab is replaceable);
-      // a double click pins it so a later preview cannot take its place.
+      // A single click only focuses/selects a file row; double click opens it
+      // and pins the tab so a later preview cannot take its place.
       const onClick = () => {
-        if (isDir) setOpen((value) => !value)
-        else {
-          if (rowRef.current) rowRef.current.focus()
-          onOpen(path, { pin: false })
+        if (isDir) {
+          setOpen((value) => !value)
+          return
         }
+        if (rowRef.current) rowRef.current.focus()
       }
       const onDoubleClick = () => {
         if (!isDir) onOpen(path, { pin: true })
@@ -1511,6 +1592,12 @@ window.__ModuleLoader__.load({
         if (open) expandedTreeDirs.add(openKey)
         else expandedTreeDirs.delete(openKey)
       }, [open, openKey])
+      // A directory that was loaded before may have changed while collapsed;
+      // revalidate it whenever it is opened or restored as an expanded row.
+      useEffect(() => {
+        if (!isDir || !open) return
+        if (store.get(cwd, path).status === 'ready') void store.sync(sessionId, cwd, path)
+      }, [isDir, open, store, sessionId, cwd, path])
       // Keep the currently previewed file inside the tree viewport.
       useEffect(() => {
         if (!isSelected || !rowRef.current) return
@@ -5617,6 +5704,45 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (noticeTimer.current) window.clearTimeout(noticeTimer.current)
           }, [])
 
+          // The tree cache only used to refresh on an explicit click. Keep the
+          // visible part of the active workspace in sync while the Files view is
+          // on screen, and pause as soon as it is hidden or the page is away.
+          useEffect(() => {
+            if (view !== 'files' || treeHidden || !sessionId || !cwd) return undefined
+            let cancelled = false
+            let running = false
+            let timer = 0
+            const tick = () => {
+              if (cancelled || running) return
+              if (document.visibilityState !== 'visible') {
+                timer = window.setTimeout(tick, TREE_POLL_MS)
+                return
+              }
+              running = true
+              void tree.syncVisible(sessionId, cwd).catch(() => {}).finally(() => {
+                running = false
+                if (!cancelled) timer = window.setTimeout(tick, TREE_POLL_MS)
+              })
+            }
+            const wake = () => {
+              if (cancelled || document.visibilityState !== 'visible') return
+              window.clearTimeout(timer)
+              tick()
+            }
+            const onVisibility = () => {
+              if (document.visibilityState === 'visible') wake()
+            }
+            document.addEventListener('visibilitychange', onVisibility)
+            window.addEventListener('focus', wake)
+            wake()
+            return () => {
+              cancelled = true
+              window.clearTimeout(timer)
+              document.removeEventListener('visibilitychange', onVisibility)
+              window.removeEventListener('focus', wake)
+            }
+          }, [view, treeHidden, sessionId, cwd, tree])
+
           useEffect(() => {
             if (!nodeMenu) return undefined
             const close = () => setNodeMenu(null)
@@ -5949,7 +6075,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               setFileReloadNonce((value) => value + 1)
             }
             setGitNonce((value) => value + 1)
-            tree.refresh(sessionId, cwd, ROOT)
+            tree.refreshVisible(sessionId, cwd)
             showNotice(COPY.gitRolledBack + '：' + display, 2200)
             return true
           }, [cwd, sessionId, showNotice, tree])
@@ -6090,7 +6216,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                 onClick: () => {
                   if (view === 'git') setGitNonce((value) => value + 1)
                   else if (view === 'history') setHistoryNonce((value) => value + 1)
-                  else tree.refresh(sessionId, cwd, ROOT)
+                  else tree.refreshVisible(sessionId, cwd)
                 },
               }, h(Icon, { name: 'refresh' })),
               h('button', {
