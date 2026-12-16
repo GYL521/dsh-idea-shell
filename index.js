@@ -19,6 +19,8 @@
  *
  *   GET /idea-shell/api/git?root=<workspace> -> { ok: true, value: GitSnapshot }
  *   GET /idea-shell/api/gitlog?root=<workspace> -> { ok: true, value: GitHistory }
+ *   POST /idea-shell/api/gitrollback { root, path }
+ *     -> { ok: true, value: { rolledBack: true, affected: [{ path, exists }] } }
  *
  * Clicking a changed file opens the diff for it, which is a third route:
  *
@@ -262,6 +264,120 @@ async function gitSnapshot(rootPath) {
     'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all',
   ])
   return { isRepo: true, root: top, cwd: rootPath, ...parseGitStatus(status, rootPath, top) }
+}
+
+function rollbackFailure(code, message, status) {
+  const error = new Error(message)
+  error.code = code
+  error.status = status
+  return error
+}
+
+async function pathExists(target) {
+  try {
+    await fsp.lstat(target)
+    return true
+  } catch (cause) {
+    if (cause && cause.code === 'ENOENT') return false
+    throw cause
+  }
+}
+
+async function indexedInGit(top, repoPath) {
+  try {
+    await runGit(top, ['ls-files', '--error-unmatch', '--', repoPath])
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function existsInHead(top, repoPath) {
+  try {
+    await runGit(top, ['cat-file', '-e', 'HEAD:' + repoPath])
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Discard one changed file in the repository and restore its committed state.
+ *
+ * Tracked paths are restored from HEAD, staged additions are removed from the
+ * index and worktree, and untracked files are cleaned. Rename/copy records are
+ * handled at the destination; a rename also restores its source. Directories
+ * and submodules are intentionally rejected: a right-click on one file should
+ * never recursively delete a directory.
+ */
+async function gitRollback(rootPath, repoPath) {
+  const requested = String(repoPath ?? '')
+  if (requested === '' || requested.includes('\0') || isAbsolute(requested)) {
+    throw rollbackFailure('bad-request', 'a repository-relative path is required', 400)
+  }
+  const top = (await runGit(rootPath, ['rev-parse', '--show-toplevel'])).trim()
+  const topAbs = resolve(top)
+  const workspace = resolve(rootPath)
+  const status = await runGit(topAbs, [
+    'status', '--porcelain=v1', '-z', '--untracked-files=all',
+  ])
+  const snapshot = parseGitStatus(status, workspace, topAbs)
+  const entry = snapshot.entries.find((item) => item.path === requested)
+  if (!entry) {
+    throw rollbackFailure('not-found', 'the file no longer has changes in Git status', 404)
+  }
+  const paths = [entry.path]
+  if ((entry.x === 'R' || entry.y === 'R') && entry.origPath && entry.origPath !== entry.path) {
+    paths.push(entry.origPath)
+  }
+  for (const repoFile of paths) {
+    const target = resolve(topAbs, repoFile)
+    if (!inside(topAbs, target) || target === topAbs) {
+      throw rollbackFailure('outside-workspace', 'refusing to roll back a path outside the repository', 403)
+    }
+    if (!inside(workspace, target) || target === workspace) {
+      throw rollbackFailure('outside-workspace', 'refusing to roll back a path outside the workspace', 403)
+    }
+    let info = null
+    try {
+      info = await fsp.lstat(target)
+    } catch (cause) {
+      if (!cause || cause.code !== 'ENOENT') throw cause
+    }
+    if (info && info.isDirectory()) {
+      throw rollbackFailure('unsupported-path', 'directories and submodules cannot be rolled back here', 400)
+    }
+  }
+  let hasHead = true
+  try {
+    await runGit(topAbs, ['rev-parse', '--verify', 'HEAD'])
+  } catch {
+    hasHead = false
+  }
+
+  if (entry.x === '?' && entry.y === '?') {
+    await runGit(topAbs, ['clean', '-f', '--', entry.path])
+  } else {
+    for (const repoFile of paths) {
+      if (hasHead && await existsInHead(topAbs, repoFile)) {
+        await runGit(topAbs, ['checkout', '-q', 'HEAD', '--', repoFile])
+        continue
+      }
+      if (await indexedInGit(topAbs, repoFile)) {
+        await runGit(topAbs, ['rm', '--cached', '-q', '-f', '--', repoFile])
+      }
+      await runGit(topAbs, ['clean', '-f', '-x', '--', repoFile])
+    }
+  }
+
+  const affected = []
+  for (const repoFile of paths) {
+    affected.push({
+      path: repoFile,
+      exists: await pathExists(join(topAbs, repoFile)),
+    })
+  }
+  return { rolledBack: true, affected }
 }
 
 /* ── commit history ──────────────────────────────────────────────────── */
@@ -622,8 +738,10 @@ async function fileDiff(rootPath, targetPath) {
 }
 
 /** Shared root validation for the routes that name a workspace. */
-async function readWorkspaceRoot(url) {
-  const value = url.searchParams.get('root') ?? ''
+async function readWorkspaceRoot(rootOrUrl) {
+  const value = typeof rootOrUrl === 'string'
+    ? rootOrUrl
+    : rootOrUrl.searchParams.get('root') ?? ''
   if (value.trim() === '') return { error: ['bad-request', 'root is required', 400] }
   const rootPath = resolve(value)
   let info
@@ -723,6 +841,42 @@ export function apply(ctx) {
             value = await gitHistory(workspace.rootPath, limit, skip)
           } catch (cause) {
             value = gitFailure(cause)
+          }
+          writeJson(res, 200, { ok: true, value })
+          return
+        }
+        if (method === 'gitrollback') {
+          if (req.method !== 'POST') {
+            failure(res, 405, 'method-error', 'method not allowed')
+            return
+          }
+          let payload
+          try {
+            payload = JSON.parse(await readBody(req))
+          } catch (cause) {
+            failure(res, 400, 'bad-request', cause instanceof Error ? cause.message : 'invalid body')
+            return
+          }
+          const root = typeof payload?.root === 'string' ? payload.root : ''
+          const path = typeof payload?.path === 'string' ? payload.path : ''
+          if (root === '' || path === '') {
+            failure(res, 400, 'bad-request', 'root and path are required')
+            return
+          }
+          const workspace = await readWorkspaceRoot(root)
+          if (workspace.error) {
+            const [code, message, status] = workspace.error
+            failure(res, status, code, message)
+            return
+          }
+          let value
+          try {
+            value = await gitRollback(workspace.rootPath, path)
+          } catch (cause) {
+            const status = cause && Number.isInteger(cause.status) ? cause.status : 500
+            const code = cause && typeof cause.code === 'string' ? cause.code : 'git-rollback-failed'
+            failure(res, status, code, cause instanceof Error ? cause.message : String(cause))
+            return
           }
           writeJson(res, 200, { ok: true, value })
           return

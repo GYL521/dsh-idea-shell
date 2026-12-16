@@ -177,6 +177,20 @@ window.__ModuleLoader__.load({
       gitDeleted: '文件已删除',
       gitOpen: '在编辑器中打开',
       gitViewDiff: '查看该文件的变更',
+      gitRollback: '回滚更改',
+      gitRollbackUntracked: '回滚（删除未跟踪文件）',
+      gitRollbackNew: '回滚（移除新文件）',
+      gitRollbackConflict: '回滚冲突（恢复到 HEAD）',
+      gitRollbackConfirm: '将丢弃「{path}」的所有未提交改动（包括暂存区），并恢复到 HEAD 的内容。',
+      gitRollbackUntrackedConfirm: '将删除未跟踪文件「{path}」，磁盘上的内容会被移除。',
+      gitRollbackNewConfirm: '将移除新文件「{path}」并删除磁盘上的内容。',
+      gitRollbackConflictConfirm: '将放弃「{path}」的冲突状态并恢复到 HEAD。',
+      gitRollbackRenameConfirm: '将回滚重命名/移动：删除新路径「{path}」并恢复原路径「{orig}」。',
+      gitRollbackUnsaved: '该文件在编辑器中还有未保存的修改，回滚后这些修改也会丢失。',
+      gitRollbackConfirmSuffix: '此操作不可撤销。确定继续吗？',
+      gitRolledBack: '已回滚',
+      gitRollbackFailed: '回滚失败',
+      gitRollbackOutside: '工作区外的文件不能在此回滚',
       modeDiff: '变更',
       diffLoading: '正在读取变更…',
       diffEmpty: '该文件没有未提交的变更',
@@ -2032,7 +2046,32 @@ window.__ModuleLoader__.load({
       return 'changes'
     }
 
-    function GitRow({ entry, onOpen }) {
+    function gitRollbackLabel(entry) {
+      if (entry.x === '?' && entry.y === '?') return COPY.gitRollbackUntracked
+      if (gitGroup(entry) === 'conflict') return COPY.gitRollbackConflict
+      if (entry.x === 'A' || entry.y === 'A') return COPY.gitRollbackNew
+      return COPY.gitRollback
+    }
+
+    function gitRollbackPrompt(entry) {
+      const shown = entry.rel || entry.path
+      const original = entry.origPath || ''
+      if ((entry.x === 'R' || entry.y === 'R') && original && original !== entry.path) {
+        return COPY.gitRollbackRenameConfirm.replace('{path}', shown).replace('{orig}', original)
+      }
+      if (entry.x === '?' && entry.y === '?') {
+        return COPY.gitRollbackUntrackedConfirm.replace('{path}', shown)
+      }
+      if (entry.x === 'A' || entry.y === 'A') {
+        return COPY.gitRollbackNewConfirm.replace('{path}', shown)
+      }
+      if (gitGroup(entry) === 'conflict') {
+        return COPY.gitRollbackConflictConfirm.replace('{path}', shown)
+      }
+      return COPY.gitRollbackConfirm.replace('{path}', shown)
+    }
+
+    function GitRow({ entry, onOpen, onContextMenu }) {
       const path = entry.rel || entry.path
       const parts = path.split('/')
       const name = parts.pop() || path
@@ -2044,9 +2083,14 @@ window.__ModuleLoader__.load({
         type: 'button',
         className: 'idea-git-row',
         'data-code': badge,
-        disabled: !openable,
+        'aria-disabled': openable ? undefined : 'true',
         title: entry.outside ? COPY.gitOutside : deleted ? COPY.gitDeleted : COPY.gitOpen,
         onClick: openable ? () => onOpen(path) : undefined,
+        onContextMenu: (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          if (typeof onContextMenu === 'function') onContextMenu(event, entry)
+        },
       },
         h('span', { className: 'idea-git-code', 'data-code': badge }, badge),
         h('span', { className: 'idea-git-name' }, name),
@@ -2064,11 +2108,13 @@ window.__ModuleLoader__.load({
      * so saves made in the same window show up without a manual refresh.
      */
     function GitStatusPanel(props) {
-      const { cwd, refreshToken, onOpen } = props
+      const { cwd, refreshToken, onOpen, onRollback } = props
       const [snapshot, setSnapshot] = useState(null)
       const [error, setError] = useState(null)
       const [busy, setBusy] = useState(true)
       const [nonce, setNonce] = useState(0)
+      const [menu, setMenu] = useState(null)
+      const [rollingBack, setRollingBack] = useState(false)
 
       useEffect(() => {
         if (!cwd) {
@@ -2102,6 +2148,36 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer)
       }, [])
 
+      useEffect(() => {
+        setMenu(null)
+      }, [cwd])
+
+      useEffect(() => {
+        if (!menu) return undefined
+        const close = () => setMenu(null)
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            close()
+          }
+        }
+        const onDown = (event) => {
+          const target = event.target
+          if (target instanceof Element && target.closest('[data-idea-git-menu]') !== null) return
+          close()
+        }
+        document.addEventListener('keydown', onKey, true)
+        document.addEventListener('mousedown', onDown, true)
+        window.addEventListener('blur', close)
+        window.addEventListener('resize', close)
+        return () => {
+          document.removeEventListener('keydown', onKey, true)
+          document.removeEventListener('mousedown', onDown, true)
+          window.removeEventListener('blur', close)
+          window.removeEventListener('resize', close)
+        }
+      }, [menu])
+
       const groups = useMemo(() => {
         const result = { conflict: [], staged: [], changes: [], untracked: [] }
         if (snapshot && Array.isArray(snapshot.entries)) {
@@ -2132,6 +2208,31 @@ window.__ModuleLoader__.load({
 
       const total = groups.conflict.length + groups.staged.length
         + groups.changes.length + groups.untracked.length
+      const openContextMenu = (event, entry) => {
+        event.preventDefault()
+        event.stopPropagation()
+        if (typeof onRollback !== 'function') return
+        const width = 230
+        const height = 42
+        const left = Math.max(4, Math.min(event.clientX, (window.innerWidth || 1200) - width - 8))
+        const top = Math.max(4, Math.min(event.clientY, (window.innerHeight || 800) - height - 8))
+        setMenu({ left, top, entry, repoRoot: snapshot.root || cwd })
+      }
+      const performRollback = async () => {
+        if (!menu || !menu.entry || menu.entry.outside || rollingBack || typeof onRollback !== 'function') return
+        const entry = menu.entry
+        const repoRoot = menu.repoRoot
+        setMenu(null)
+        setRollingBack(true)
+        try {
+          await onRollback(entry, repoRoot)
+        } catch (cause) {
+          console.error('[idea-shell] git rollback failed', cause)
+        } finally {
+          setRollingBack(false)
+          setNonce((value) => value + 1)
+        }
+      }
       const section = (title, rows) => (rows.length === 0 ? null : h('div', { className: 'idea-git-section' },
         h('div', { className: 'idea-git-section-title' },
           h('span', null, title),
@@ -2141,10 +2242,11 @@ window.__ModuleLoader__.load({
           key: entry.path + ':' + entry.x + entry.y + ':' + index,
           entry,
           onOpen,
+          onContextMenu: openContextMenu,
         })),
       ))
 
-      return h('div', { className: 'idea-git' },
+      return h(React.Fragment, null, h('div', { className: 'idea-git' },
         h('div', { className: 'idea-git-head' },
           h('div', { className: 'idea-git-branch' },
             h('span', { className: 'idea-git-branchicon' }, '⎇'),
@@ -2165,7 +2267,19 @@ window.__ModuleLoader__.load({
             section(COPY.gitChanges, groups.changes),
             section(COPY.gitUntracked, groups.untracked),
           ),
-      )
+      ), menu ? h('div', {
+        className: 'idea-node-menu',
+        'data-idea-git-menu': '',
+        role: 'menu',
+        style: { left: menu.left, top: menu.top },
+      }, h('button', {
+        type: 'button',
+        className: 'idea-node-menu-row',
+        role: 'menuitem',
+        disabled: menu.entry.outside || rollingBack,
+        title: menu.entry.outside ? COPY.gitRollbackOutside : undefined,
+        onClick: performRollback,
+      }, gitRollbackLabel(menu.entry))) : null)
     }
 
     /* ── commit history ─────────────────────────────────────────────── */
@@ -4064,6 +4178,8 @@ window.__ModuleLoader__.load({
 #idea-shell-root .idea-git-row:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
 #idea-shell-root .idea-git-row:disabled { cursor: default; opacity: .5; }
 #idea-shell-root .idea-git-row:disabled:hover { background: transparent; }
+#idea-shell-root .idea-git-row[aria-disabled="true"] { cursor: default; opacity: .5; }
+#idea-shell-root .idea-git-row[aria-disabled="true"]:hover { background: transparent; }
 #idea-shell-root .idea-git-code {
   flex: 0 0 auto; width: 16px; text-align: center;
   font-family: var(--dsh-font-family-code, ui-monospace, Menlo, monospace);
@@ -4605,6 +4721,10 @@ window.__ModuleLoader__.load({
 #idea-shell-root .idea-node-menu-row:hover {
   background: color-mix(in srgb, currentColor 10%, transparent); opacity: 1;
 }
+#idea-shell-root .idea-node-menu-row:disabled {
+  cursor: default; opacity: .4;
+}
+#idea-shell-root .idea-node-menu-row:disabled:hover { background: transparent; }
 #idea-shell-root .idea-copy-toast {
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
   z-index: 2147482600; padding: 7px 12px; border-radius: 8px;
@@ -5477,11 +5597,16 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           const [revealNonce, setRevealNonce] = useState(0)
           const [diffTarget, setDiffTarget] = useState(null)
           const [commitView, setCommitView] = useState(null)
+          const [fileReloadNonce, setFileReloadNonce] = useState(0)
           const dirtyRef = useRef(false)
           const [incomingPreview, setIncomingPreview] = useState(null)
           const [nodeMenu, setNodeMenu] = useState(null)
           const [notice, setNotice] = useState('')
           const noticeTimer = useRef(0)
+          const tabsRef = useRef(tabs)
+          const selectedRef = useRef(selected)
+          tabsRef.current = tabs
+          selectedRef.current = selected
           const changeView = useCallback((next) => {
             setView(next)
             savePreference(EXPLORER_VIEW_KEY, next)
@@ -5734,6 +5859,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             if (!next) return
             const wantsDiff = Boolean(options && options.diff)
             const pin = Boolean(options && options.pin)
+            const keepView = Boolean(options && options.keepView)
             const ownerRoot = (options && options.root) || cwd
             const ownerSession = (options && options.sessionId) || sessionId
             const target = previewAbsolutePath(ownerRoot, next)
@@ -5744,7 +5870,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               setPreviewHidden(false)
               if (pin) setTabs((previous) => mountTab(previous, target, true, ownerRoot, ownerSession))
               if (wantsDiff) setDiffTarget({ path: target, nonce: Date.now() })
-              revealPath(target, false)
+              if (!keepView) revealPath(target, false)
               return
             }
             if (dirtyRef.current && !window.confirm(COPY.discard)) return
@@ -5753,13 +5879,80 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             setTabs((previous) => mountTab(previous, target, pin, ownerRoot, ownerSession))
             setSelected(target)
             if (wantsDiff) setDiffTarget({ path: target, nonce: Date.now() })
-            revealPath(target, false)
+            if (!keepView) revealPath(target, false)
           }, [selected, revealPath, cwd, sessionId])
 
           const openLinkedFile = useCallback((next) => openFile(next, {
             root: activeRoot,
             sessionId: activeSessionId,
           }), [openFile, activeRoot, activeSessionId])
+
+          const rollbackGit = useCallback(async (entry, repoRoot) => {
+            if (!entry || entry.outside || !repoRoot) return false
+            const display = entry.rel || entry.path
+            const target = previewAbsolutePath(repoRoot, entry.path)
+            const original = entry.origPath ? previewAbsolutePath(repoRoot, entry.origPath) : ''
+            const checkedSelected = selectedRef.current
+            const affectsSelected = Boolean(checkedSelected)
+              && (checkedSelected === target || (original !== '' && checkedSelected === original))
+            let message = gitRollbackPrompt(entry)
+            if (affectsSelected && dirtyRef.current) message += '\n\n' + COPY.gitRollbackUnsaved
+            message += '\n\n' + COPY.gitRollbackConfirmSuffix
+            if (!window.confirm(message)) return false
+            let result
+            try {
+              const response = await fetch(new URL('idea-shell/api/gitrollback', document.baseURI), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ root: cwd, path: entry.path }),
+              })
+              const json = await response.json()
+              if (!response.ok || !json || json.ok !== true) {
+                throw new Error(json?.error?.message || ('HTTP ' + response.status))
+              }
+              result = json.value
+            } catch (cause) {
+              const detail = cause instanceof Error && cause.message ? '：' + cause.message : ''
+              showNotice(COPY.gitRollbackFailed + detail, 6000)
+              return false
+            }
+            const affected = Array.isArray(result?.affected) ? result.affected : []
+            const currentSelected = selectedRef.current
+            const removed = new Set()
+            let reloadSelected = false
+            for (const item of affected) {
+              const absolute = previewAbsolutePath(repoRoot, item.path)
+              if (!absolute) continue
+              if (item.exists) {
+                if (absolute === currentSelected) reloadSelected = true
+              } else {
+                removed.add(absolute)
+              }
+            }
+            if (removed.size > 0) {
+              const currentTabs = tabsRef.current
+              const index = currentTabs.findIndex((tab) => tab.path === currentSelected)
+              const rest = currentTabs.filter((tab) => !removed.has(tab.path))
+              if (rest.length !== currentTabs.length) setTabs(rest)
+              if (removed.has(currentSelected)) {
+                const neighbour = index >= 0
+                  ? (rest[index] || rest[index - 1] || null)
+                  : (rest[0] || null)
+                setSelected(neighbour ? neighbour.path : null)
+                setCommitView(null)
+                dirtyRef.current = false
+              }
+            }
+            if (reloadSelected) {
+              dirtyRef.current = false
+              setCommitView(null)
+              setFileReloadNonce((value) => value + 1)
+            }
+            setGitNonce((value) => value + 1)
+            tree.refresh(sessionId, cwd, ROOT)
+            showNotice(COPY.gitRolledBack + '：' + display, 2200)
+            return true
+          }, [cwd, sessionId, showNotice, tree])
 
           /** Activation from the strip itself: switches without adding a tab. */
           const activateTab = useCallback((next, options) => {
@@ -5910,7 +6103,8 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
               ? h(GitStatusPanel, {
                 cwd,
                 refreshToken: gitNonce,
-                onOpen: (next) => openFile(next, { diff: true, pin: true }),
+                onOpen: (next) => openFile(next, { diff: true, pin: true, keepView: true }),
+                onRollback: rollbackGit,
               })
               : view === 'history'
                 ? h(GitHistoryPanel, {
@@ -5969,7 +6163,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
             }),
             selected && activeSessionId && activeRoot
               ? h(FileWorkspace, {
-                key: activeSessionId + ':' + selected + ':' + (commitView && commitView.path === selected ? commitView.rev : ''),
+                key: activeSessionId + ':' + selected + ':' + (commitView && commitView.path === selected ? commitView.rev : '') + ':' + fileReloadNonce,
                 remote,
                 sessionId: activeSessionId,
                 cwd: activeRoot,
