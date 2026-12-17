@@ -779,7 +779,7 @@ function gitFailure(cause) {
 }
 
 const TASK_STORE = join(process.env.USERPROFILE || homedir(), '.dsh', 'idea-shell', 'tasks.json')
-const TASK_STORE_VERSION = 1
+const TASK_STORE_VERSION = 2
 const TASK_SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/
 const TASK_FIELD_MAX = 8000
 const TASK_TITLE_MAX = 300
@@ -814,9 +814,13 @@ const TASK_FIELD_LABELS = {
 /**
  * User-facing switches. `turnConfirm` decides when a finished reply asks for
  * confirmation (always / only turns that ran a tool / never), and `autoCompact`
- * decides whether confirming also compacts the session.
+ * decides whether confirming also compacts the session. `autoConfirm`
+ * ("每轮自动确认完成") removes the confirmation step entirely: the completion the
+ * Agent requests finalizes itself, and a finished turn closes its card with the
+ * summary plus compaction instead of raising the bar. It is off by default — the
+ * user opts in from the task panel, otherwise every finish is confirmed by hand.
  */
-const TASK_SETTINGS_DEFAULTS = { turnConfirm: 'always', autoCompact: true }
+const TASK_SETTINGS_DEFAULTS = { turnConfirm: 'always', autoCompact: true, autoConfirm: false }
 const TURN_CONFIRM_MODES = ['always', 'tools', 'off']
 
 function emptyTaskStore() {
@@ -924,7 +928,11 @@ async function loadTaskStore() {
   } catch (cause) {
     throw new Error(`task store is not valid JSON: ${cause instanceof Error ? cause.message : String(cause)}`)
   }
-  if (!parsed || typeof parsed !== 'object' || parsed.version !== TASK_STORE_VERSION) return emptyTaskStore()
+  const storedVersion = parsed && typeof parsed === 'object' && Number.isInteger(parsed.version) ? parsed.version : 0
+  // 1 -> 2 only changed the `autoConfirm` default, so a v1 file migrates in place.
+  if (!parsed || typeof parsed !== 'object' || (storedVersion !== 1 && storedVersion !== TASK_STORE_VERSION)) {
+    return emptyTaskStore()
+  }
   const store = emptyTaskStore()
   if (parsed.sessions && typeof parsed.sessions === 'object') {
     for (const [id, session] of Object.entries(parsed.sessions)) {
@@ -962,6 +970,11 @@ async function loadTaskStore() {
     }
     if (typeof parsed.settings.autoCompact === 'boolean') {
       store.settings.autoCompact = parsed.settings.autoCompact
+    }
+    // v1 stores carried the old opt-out default (true). v2 turns the flag into an
+    // opt-in, so a v1 file is reset instead of silently auto-confirming.
+    if (storedVersion !== 1 && typeof parsed.settings.autoConfirm === 'boolean') {
+      store.settings.autoConfirm = parsed.settings.autoConfirm
     }
   }
   return store
@@ -1307,35 +1320,56 @@ function userMessageText(event) {
  * active card is what the Agent worked on, so it turns pending; without one a
  * light automatic card carries the turn and is discarded (not reopened) when
  * the user answers "还没完成".
+ *
+ * With「每轮自动确认完成」on, no bar is shown at all: the card this turn belongs
+ * to is finalized right here (handoff summary + compaction) and its id comes
+ * back so the caller can start the compaction. A session without any card stays
+ * empty — there is nothing to confirm, and inventing a card only to close it
+ * would fill the history with noise.
  */
 async function markTurnConfirmable(sessionId, title, usedTool) {
-  await withTaskStore((store) => {
+  return withTaskStore((store) => {
     const settings = store.settings || TASK_SETTINGS_DEFAULTS
-    if (settings.turnConfirm === 'off') return
-    if (settings.turnConfirm === 'tools' && usedTool !== true) return
+    if (settings.turnConfirm === 'off') return null
+    if (settings.turnConfirm === 'tools' && usedTool !== true) return null
     const session = ensureTaskSession(store, sessionId)
     const now = new Date().toISOString()
+    const autoConfirm = settings.autoConfirm === true
     const dropAutoPending = () => {
       session.tasks = session.tasks.filter((task) => !(task.auto === true && task.status === 'pending'))
+    }
+    const finalize = (task) => {
+      task.status = 'pending'
+      task.pendingAt = now
+      task.pendingReady = false
+      task.compaction = null
+      task.updatedAt = now
+      session.activeTaskId = task.id
+      const done = confirmTaskInSession(store, sessionId, task.id, '')
+      if (settings.autoCompact === false) done.compaction = null
+      return done.id
     }
     const active = session.tasks.find((task) => task.status === 'active')
     if (active) {
       dropAutoPending()
+      if (autoConfirm) return finalize(active)
       active.status = 'pending'
       active.pendingAt = now
       active.pendingReady = true
       active.compaction = null
       active.updatedAt = now
       session.activeTaskId = active.id
-      return
+      return null
     }
     const pending = session.tasks.find((task) => task.status === 'pending')
     if (pending) {
+      if (autoConfirm) return finalize(pending)
       pending.pendingReady = true
       pending.updatedAt = now
       session.activeTaskId = pending.id
-      return
+      return null
     }
+    if (autoConfirm) return null
     dropAutoPending()
     const root = session.tasks.length > 0 && typeof session.tasks[0].root === 'string'
       ? session.tasks[0].root
@@ -1349,6 +1383,7 @@ async function markTurnConfirmable(sessionId, title, usedTool) {
     }
     session.tasks.push(card)
     session.activeTaskId = card.id
+    return null
   })
 }
 
@@ -1407,9 +1442,10 @@ async function writeCompactionDiag(info) {
 }
 
 /** Record why no compaction door opened; the message stays short for the bar. */
-function collectCompactionDiag(agent, compaction, commands) {
+function collectCompactionDiag(agent, compaction, commands, door) {
   const diag = {
     at: new Date().toISOString(),
+    door: door || '',
     backend: Boolean(compaction && typeof compaction.compactNow === 'function'),
     commands: Boolean(commands),
   }
@@ -1450,13 +1486,12 @@ function collectCompactionDiag(agent, compaction, commands) {
 }
 
 /**
- * The compaction seam is mounted inside the session leaf and isolated there, so
- * a profile plugin cannot read it. The `/compact` command lives in that same
- * leaf and is registered on the shared command registry, which is the one
- * public door we have; falling back to a directly injected backend keeps
- * shared-backend compositions working.
+ * Run the same compaction `/compact` runs. A resolved backend is called
+ * directly (the desktop presets mount it behind `isolate`, where the root
+ * registry has no `/compact` at all, so the command is only a fallback for
+ * compositions that share one), and every phase is reported back to the caller.
  */
-async function compactSession({ agent, compaction, commands, signal }) {
+async function compactSession({ agent, compaction, commands, signal, door }) {
   if (compaction && typeof compaction.compactNow === 'function') {
     const result = await compaction.compactNow(agent, signal)
     if (!result) return { tokens: 0, message: '没有可压缩的历史' }
@@ -1469,10 +1504,12 @@ async function compactSession({ agent, compaction, commands, signal }) {
     : undefined
   const result = settled && settled.result ? settled.result : null
   if (!result) {
-    const diag = collectCompactionDiag(agent, compaction, commands)
+    const diag = collectCompactionDiag(agent, compaction, commands, door)
     await writeCompactionDiag(diag)
     const found = Array.isArray(diag.names) ? diag.names.slice(0, 8).join(',') : String(diag.names)
-    throw new Error(`当前环境不支持压缩（commands=${diag.commands ? 'y' : 'n'}, 可用=${found || '无'}）`)
+    const error = new Error(`会话的压缩后端没有就绪（已尝试 preset/scan/agent/root；诊断写入 compaction-diag.json，可用=${found || '无'}）`)
+    error.code = 'no-backend'
+    throw error
   }
   if (result.kind === 'error') {
     const busy = /not idle|active compaction/i.test(String(result.text || ''))
@@ -1491,19 +1528,30 @@ async function compactSession({ agent, compaction, commands, signal }) {
  * same manual compaction `/compact` uses. Every phase is written to the task so
  * the bar above the composer can show progress.
  */
-async function runTaskCompaction({ sessionId, taskId, agent, compaction, commands, signal }) {
-  if (!agent || typeof agent.whenIdle !== 'function') {
+async function runTaskCompaction({ sessionId, taskId, agent, resolveAgent, resolveCompaction, resolveCommands, signal }) {
+  const currentAgent = () => (typeof resolveAgent === 'function' ? resolveAgent() : agent)
+  let live = currentAgent()
+  if (!live || typeof live.whenIdle !== 'function') {
     await recordTaskCompaction(sessionId, taskId, { status: 'failed', message: '会话不在运行，未压缩' })
     return
   }
   await recordTaskCompaction(sessionId, taskId, { status: 'waiting', message: '等待本轮结束后压缩' })
   const deadline = Date.now() + 180000
+  let attempts = 0
   while (Date.now() < deadline && !signal.aborted) {
     try {
-      await Promise.race([agent.whenIdle(), delay(Math.min(2000, Math.max(0, deadline - Date.now())))])
+      await Promise.race([live.whenIdle(), delay(Math.min(2000, Math.max(0, deadline - Date.now())))])
       if (signal.aborted) break
+      live = currentAgent() || live
       await recordTaskCompaction(sessionId, taskId, { status: 'running', message: '正在总结并压缩会话' })
-      const outcome = await compactSession({ agent, compaction, commands, signal })
+      const resolved = resolveCompaction(live)
+      const outcome = await compactSession({
+        agent: live,
+        compaction: resolved && resolved.service,
+        commands: resolveCommands(live),
+        signal,
+        door: resolved && resolved.door,
+      })
       await recordTaskCompaction(sessionId, taskId, {
         status: 'done',
         tokens: outcome.tokens,
@@ -1513,6 +1561,13 @@ async function runTaskCompaction({ sessionId, taskId, agent, compaction, command
     } catch (cause) {
       if (signal.aborted) break
       if (cause && cause.code === 'busy') {
+        await delay(1500)
+        continue
+      }
+      // A preset mounts shortly after the session opens; one short retry turns
+      // "the backend is not there yet" into a success.
+      if (cause && cause.code === 'no-backend' && attempts < 1) {
+        attempts += 1
         await delay(1500)
         continue
       }
@@ -1526,12 +1581,12 @@ async function runTaskCompaction({ sessionId, taskId, agent, compaction, command
   })
 }
 
-function taskToolDefinition(resolveRoot) {
+function taskToolDefinition(resolveRoot, scheduleCompaction) {
   const properties = {
     action: {
       type: 'string',
       enum: ['start', 'update', 'complete', 'inject', 'memory'],
-      description: 'start：自动新建并开始一个新任务（会暂停当前活跃任务）；update：更新当前活跃任务；complete：请求用户确认完成当前任务（只标记为待确认，不会直接完成；仅在用户明确要求结束时）；inject：把当前任务卡与项目记忆重新注入会话（用户要求重注时）；memory：写入当前工作区的项目记忆（仅在用户明确要求时）。',
+      description: 'start：自动新建并开始一个新任务（会暂停当前活跃任务）；update：更新当前活跃任务；complete：结束当前任务（「每轮自动确认完成」打开时直接完成并触发总结压缩，默认关闭、只标记为待确认；仅在用户明确要求结束时调用）；inject：把当前任务卡与项目记忆重新注入会话（用户要求重注时）；memory：写入当前工作区的项目记忆（仅在用户明确要求时）。',
     },
     handoff: {
       type: 'string',
@@ -1552,7 +1607,7 @@ function taskToolDefinition(resolveRoot) {
   }
   return {
     name: 'idea_shell_task',
-    description: '管理当前会话的 idea-shell 任务卡与项目记忆。每次开始新的工作项时，必须先用 action="start" 自动创建并开始任务卡，不要要求用户手动新建；同一任务进行中用 action="update" 更新当前活跃任务的内容。只有用户在当前对话中明确要求结束任务时才用 action="complete"（它只会把任务标记为待确认，用户在界面点「已完成」后才会正式完成并自动总结、压缩），只有用户要求重注任务卡时才用 action="inject"，只有用户明确要求把约定记入项目记忆时才用 action="memory"，不要自行调用这三个动作。若已有进行中的任务，只有确实开始新的工作项才用 start。任务的暂停/继续由用户在界面操作。',
+    description: '管理当前会话的 idea-shell 任务卡与项目记忆。每次开始新的工作项时，必须先用 action="start" 自动创建并开始任务卡，不要要求用户手动新建；同一任务进行中用 action="update" 更新当前活跃任务的内容。只有用户在当前对话中明确要求结束任务时才用 action="complete"（默认只把任务标记为待确认；若用户打开了「每轮自动确认完成」（默认关闭），则立刻完成并触发自动总结压缩），只有用户要求重注任务卡时才用 action="inject"，只有用户明确要求把约定记入项目记忆时才用 action="memory"，不要自行调用这三个动作。若已有进行中的任务，只有确实开始新的工作项才用 start。任务的暂停/继续由用户在界面操作。',
     parameters: {
       type: 'object',
       properties,
@@ -1576,6 +1631,9 @@ function taskToolDefinition(resolveRoot) {
           return [{ type: 'text', text: `已写入项目记忆：${value.path}` }]
         }
         if (value.action === 'complete') {
+          if (value.autoConfirmed === true) {
+            return [{ type: 'text', text: `任务「${value.title}」已自动确认完成，正在总结并压缩会话（可在「开关」里关闭「每轮自动确认完成」）。` }]
+          }
           return [{ type: 'text', text: `任务「${value.title}」已标记为待确认；请在输入框上方点「已完成」后才会正式完成。` }]
         }
         if (value.action === 'inject') {
@@ -1626,9 +1684,27 @@ function taskToolDefinition(resolveRoot) {
         const handoff = typeof args.handoff === 'string' ? args.handoff : ''
         const result = await withTaskStore((store) => {
           const task = markTaskPending(store, sessionId, handoff)
-          return { action: 'complete', id: task.id, title: task.title, updatedAt: task.updatedAt, pending: true }
+          const settings = store.settings || TASK_SETTINGS_DEFAULTS
+          // "自动确认完成": a completion the Agent explicitly asked for skips the
+          // confirmation bar and finalizes itself. Turn-end cards still wait.
+          if (settings.autoConfirm === false) {
+            return {
+              action: 'complete', id: task.id, title: task.title, updatedAt: task.updatedAt,
+              pending: true, autoConfirmed: false,
+            }
+          }
+          const done = confirmTaskInSession(store, sessionId, task.id, handoff)
+          if (settings.autoCompact === false) done.compaction = null
+          return {
+            action: 'complete', id: done.id, title: done.title, updatedAt: done.updatedAt,
+            pending: false, autoConfirmed: true,
+          }
         })
-        armPendingReady(agent, sessionId, result.id)
+        if (result.autoConfirmed === true) {
+          if (typeof scheduleCompaction === 'function') scheduleCompaction(sessionId, result.id)
+        } else {
+          armPendingReady(agent, sessionId, result.id)
+        }
         return result
       }
       if (action === 'inject') {
@@ -1736,9 +1812,15 @@ export function apply(ctx) {
         turnTools.delete(session.id)
         const title = lastUserText.get(session.id) || ''
         queueMicrotask(() => {
-          markTurnConfirmable(session.id, title, usedTool).catch((cause) => {
-            console.warn('[idea-shell] could not make the finished turn confirmable:', cause)
-          })
+          markTurnConfirmable(session.id, title, usedTool)
+            .then((confirmedId) => {
+              // 「每轮自动确认完成」: the turn already finalized its card, so the
+              // compaction starts here instead of waiting for a click.
+              if (typeof confirmedId === 'string') scheduleTaskCompaction(session.id, confirmedId)
+            })
+            .catch((cause) => {
+              console.warn('[idea-shell] could not make the finished turn confirmable:', cause)
+            })
         })
         return
       }
@@ -1757,29 +1839,93 @@ export function apply(ctx) {
 
   const compactionRuns = new Set()
   /**
-   * The compaction seam is mounted per session: agent presets register it
-   * inside the session leaf behind `isolate.compaction`, so it is invisible
-   * here. Prefer the agent's own context (covers shared scopes), then the
-   * root-level service; `/compact` through the command registry is the last
-   * and, on the desktop preset, the only working door.
+   * Locate a service implementation published anywhere inside one agent's
+   * Cordis subtree. Preset rows mount behind `isolate`, so neither
+   * `agent.ctx.<name>` nor the profile's own injection can see them; the
+   * preset registry solves that with its scope bindings, and this scan is the
+   * same relation read straight from the service store. It keeps working when
+   * a binding is missing (a resumed or recomposed agent), which is exactly the
+   * case where the registry-based door returns undefined.
+   */
+  function findScopedService(agent, name) {
+    try {
+      const ctx = agent && agent.ctx
+      const store = ctx && ctx.reflect && ctx.reflect.store
+      const own = ctx && ctx.fiber
+      if (!store || !own) return undefined
+      const matches = []
+      for (const key of Object.getOwnPropertySymbols(store)) {
+        const impl = store[key]
+        if (!impl || impl.name !== name || !impl.value) continue
+        const fiber = impl.ctx && impl.ctx.fiber
+        if (!fiber) continue
+        let depth = 0
+        for (let current = fiber; current; depth += 1) {
+          if (current === own) {
+            matches.push({ value: impl.value, depth })
+            break
+          }
+          const parent = current.parent && current.parent.fiber
+          if (!parent || parent === current) break
+          current = parent
+        }
+      }
+      if (matches.length === 0) return undefined
+      matches.sort((left, right) => left.depth - right.depth)
+      return matches[0].value
+    } catch (cause) {
+      return undefined
+    }
+  }
+
+  /** Every door into one agent's own composition, cheapest first. */
+  function compactionDoors(agent) {
+    const doors = []
+    doors.push(() => {
+      const presets = agentPresetsService
+      if (!presets || typeof presets.serviceFor !== 'function') return undefined
+      return presets.serviceFor(agent, 'compaction')
+    })
+    doors.push(() => findScopedService(agent, 'compaction'))
+    doors.push(() => (agent && agent.ctx ? agent.ctx.compaction : undefined))
+    doors.push(() => compactionService)
+    return doors
+  }
+
+  /**
+   * The compaction seam is mounted per session behind `isolate.compaction`, so
+   * the preset registry is the documented door and the store scan above the
+   * fallback for a missing binding. Returns the door that answered so a failure
+   * can say which of them was tried.
    */
   function resolveCompaction(agent) {
+    const names = ['preset', 'scan', 'agent', 'root']
+    const doors = compactionDoors(agent)
+    for (let index = 0; index < doors.length; index += 1) {
+      try {
+        const service = doors[index]()
+        if (service && typeof service.compactNow === 'function') {
+          return { service, door: names[index] }
+        }
+      } catch (cause) {
+        // This door cannot resolve the agent; try the next one.
+      }
+    }
+    return { service: undefined, door: '' }
+  }
+
+  /** A preset-scoped command registry, so `/compact` resolves scoped shadows. */
+  function resolveCommands(agent) {
     try {
       const presets = agentPresetsService
       if (presets && typeof presets.serviceFor === 'function') {
-        const scoped = presets.serviceFor(agent, 'compaction')
-        if (scoped && typeof scoped.compactNow === 'function') return scoped
+        const scoped = presets.serviceFor(agent, 'commands')
+        if (scoped && typeof scoped.execute === 'function') return scoped
       }
     } catch (cause) {
-      // The preset registry cannot resolve this agent.
+      // Fall through to the profile-level registry.
     }
-    try {
-      const scoped = agent && agent.ctx ? agent.ctx.compaction : undefined
-      if (scoped && typeof scoped.compactNow === 'function') return scoped
-    } catch (cause) {
-      // The session leaf mounts no compaction backend.
-    }
-    return compactionService
+    return commandsService
   }
 
   /** Start "自动压缩" once per confirmed task; every phase lands on the card. */
@@ -1795,8 +1941,15 @@ export function apply(ctx) {
       sessionId,
       taskId,
       agent,
-      compaction: resolveCompaction(agent),
-      commands: commandsService,
+      // Resolution happens again right before the call: a preset mounts after
+      // the session opens, so an early snapshot can legitimately be empty.
+      resolveAgent: () => (
+        agentsService && typeof agentsService.get === 'function'
+          ? agentsService.get(sessionId)
+          : agent
+      ),
+      resolveCompaction,
+      resolveCommands,
       signal: controller.signal,
     })
       .catch((cause) => recordTaskCompaction(sessionId, taskId, { status: 'failed', message: compactionMessage(cause) }))
@@ -1816,7 +1969,7 @@ export function apply(ctx) {
         throw new Error('当前会话的工作区不可用')
       }
       return workingDirectoryService.ensure(agent, signal)
-    }))
+    }, scheduleTaskCompaction))
   })
 
   let requestRejection
@@ -2188,6 +2341,7 @@ export function apply(ctx) {
                 store.settings.turnConfirm = input.turnConfirm
               }
               if (typeof input.autoCompact === 'boolean') store.settings.autoCompact = input.autoCompact
+              if (typeof input.autoConfirm === 'boolean') store.settings.autoConfirm = input.autoConfirm
               return { settings: store.settings }
             })
             writeJson(res, 200, { ok: true, value })

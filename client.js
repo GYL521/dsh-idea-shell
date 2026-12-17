@@ -242,7 +242,8 @@ window.__ModuleLoader__.load({
       settingsTurnConfirmAlways: '每轮都问',
       settingsTurnConfirmTools: '仅用过工具的回合',
       settingsTurnConfirmOff: '关闭',
-      settingsAutoCompact: '确认完成后自动压缩会话',
+  settingsAutoCompact: '确认完成后自动压缩会话',
+  settingsAutoConfirm: '每轮自动确认完成（轮末不再弹确认条，直接完成并压缩）',
       settingsSaved: '开关已保存',
       modeDiff: '变更',
       diffLoading: '正在读取变更…',
@@ -2899,6 +2900,7 @@ window.__ModuleLoader__.load({
       const settings = {
         turnConfirm: 'always',
         autoCompact: true,
+        autoConfirm: false,
         ...(state && state.settings && typeof state.settings === 'object' ? state.settings : {}),
       }
 
@@ -3041,7 +3043,15 @@ window.__ModuleLoader__.load({
                   disabled: busy,
                   onChange: (change) => changeSettings({ autoCompact: change.currentTarget.checked }),
                 }),
-                h('span', null, COPY.settingsAutoCompact))),
+                h('span', null, COPY.settingsAutoCompact)),
+              h('label', { className: 'idea-taskdock-check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: settings.autoConfirm !== false,
+                  disabled: busy,
+                  onChange: (change) => changeSettings({ autoConfirm: change.currentTarget.checked }),
+                }),
+                h('span', null, COPY.settingsAutoConfirm))),
             h('div', { className: 'idea-taskdock-foot' },
               h('span', null, COPY.taskMemoryFile),
               h('span', null, COPY.taskDockHint)))
