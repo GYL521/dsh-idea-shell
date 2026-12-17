@@ -199,6 +199,51 @@ window.__ModuleLoader__.load({
       gitRolledBack: '已回滚',
       gitRollbackFailed: '回滚失败',
       gitRollbackOutside: '工作区外的文件不能在此回滚',
+      taskDock: '任务',
+      taskDockHint: '当前任务、完成与历史；任务卡由助手自动维护，项目记忆是工作区文件',
+      taskCurrent: '当前任务',
+      taskHistory: '历史任务',
+      taskUntitled: '未命名任务',
+      taskStatusActive: '进行中',
+      taskStatusPaused: '已暂停',
+      taskStatusPending: '待确认',
+      taskStatusDone: '已完成',
+      taskEmpty: '当前会话还没有任务卡，助手开始新工作时会自动创建。',
+      taskNoHistory: '暂无历史任务',
+      taskCancel: '取消',
+      taskHandoff: '交接摘要',
+      taskHandoffHint: '可留空，留空时按任务卡自动生成；摘要只保存在历史里。',
+      taskHandoffPlaceholder: '可选：给下一个会话留一段交接说明…',
+      taskResume: '继续',
+      taskMemoryFile: '项目记忆：工作区 .dsh/idea-shell/memory.md',
+      taskLoadError: '无法读取任务',
+      taskError: '任务操作失败',
+      taskUpdatedAt: '更新于',
+      taskDockPendingHint: '任务已做完，等待你在输入框上方确认；确认后才会正式完成。',
+      taskDockCompleteHint: '助手结束任务时会在输入框上方请求你确认完成。',
+      taskConfirmTitle: '任务「{title}」做完了吗？',
+      taskConfirmBody: '只有点「已完成」才会正式收尾；确认后会自动生成交接摘要并压缩会话上下文。',
+      taskConfirmBodyAuto: '这一轮工作做完了吗？点「已完成」会记录一张任务卡并压缩会话；点「还没完成」只关掉本次提示。',
+      taskConfirmYes: '已完成',
+      taskConfirmNo: '还没完成',
+      taskConfirmWorking: '正在总结并压缩会话…',
+      taskConfirmDone: '已完成，会话已压缩',
+      taskConfirmFinished: '已完成',
+      taskConfirmRejected: '已回到进行中',
+      taskConfirmClosed: '已关闭本次确认提示',
+      taskConfirmFailed: '已完成，但压缩失败：{message}',
+      taskConfirmRetry: '重试压缩',
+      taskCompactBadge: '已压缩 {tokens} tokens',
+      taskCompactFailedBadge: '压缩失败',
+      taskConfirmDismiss: '知道了',
+      taskConfirmError: '任务确认失败',
+      settingsTitle: '开关',
+      settingsTurnConfirm: '回复结束后询问是否完成',
+      settingsTurnConfirmAlways: '每轮都问',
+      settingsTurnConfirmTools: '仅用过工具的回合',
+      settingsTurnConfirmOff: '关闭',
+      settingsAutoCompact: '确认完成后自动压缩会话',
+      settingsSaved: '开关已保存',
       modeDiff: '变更',
       diffLoading: '正在读取变更…',
       diffEmpty: '该文件没有未提交的变更',
@@ -1211,6 +1256,44 @@ window.__ModuleLoader__.load({
       return payload.value ?? null
     }
 
+    /** Read the task cards for one session. */
+    async function fetchTaskState(sessionId) {
+      const url = new URL(apiUrl('tasks'))
+      url.searchParams.set('sessionId', sessionId)
+      const response = await fetch(url, { cache: 'no-store' })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        payload = null
+      }
+      if (!response.ok || !payload || payload.ok !== true) {
+        const message = payload && payload.error && payload.error.message
+        throw new Error(message || (COPY.taskLoadError + ' (HTTP ' + response.status + ')'))
+      }
+      return payload.value ?? null
+    }
+
+    /** One task mutation (`complete` or `continue`). */
+    async function taskRequest(name, body) {
+      const response = await fetch(apiUrl('tasks/' + name), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        payload = null
+      }
+      if (!response.ok || !payload || payload.ok !== true) {
+        const message = payload && payload.error && payload.error.message
+        throw new Error(message || (COPY.taskError + ' (HTTP ' + response.status + ')'))
+      }
+      return payload.value ?? null
+    }
+
     /** Splits a Remote failure into a human sentence. */
     const ERRORS = {
       'workspace-file/not-found': '文件不存在',
@@ -1546,6 +1629,7 @@ window.__ModuleLoader__.load({
       plus: 'M12 5v14M5 12h14',
       terminal: 'M4 5h16v14H4zM8 9l3 3-3 3M13 15h4',
       search: 'M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L21 21',
+      task: 'M7 4h10v16H7zM9.5 8h5M9.5 12h5M9.5 16h3',
     }
 
     function Icon({ name, size = 14 }) {
@@ -2689,6 +2773,480 @@ window.__ModuleLoader__.load({
             disabled: busy,
             onClick: () => setLimit((value) => value + 80),
           }, busy ? COPY.loading : COPY.gitHistoryLoadMore)
+          : null,
+      )
+    }
+
+    /* ── task dock ──────────────────────────────────────────────────── */
+
+    function taskStatusLabel(status) {
+      if (status === 'active') return COPY.taskStatusActive
+      if (status === 'paused') return COPY.taskStatusPaused
+      if (status === 'pending') return COPY.taskStatusPending
+      if (status === 'done') return COPY.taskStatusDone
+      return String(status ?? '')
+    }
+
+    function taskStamp(value) {
+      const time = Date.parse(String(value || ''))
+      if (!Number.isFinite(time)) return ''
+      const date = new Date(time)
+      const pad = (number) => String(number).padStart(2, '0')
+      return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+        + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+    }
+
+    function taskSorted(tasks) {
+      return [...tasks].sort((left, right) => (
+        (Date.parse(String(right.updatedAt || '')) || 0) - (Date.parse(String(left.updatedAt || '')) || 0)
+      ))
+    }
+
+    function taskCompactBadge(task) {
+      const compaction = task && task.compaction
+      if (!compaction || typeof compaction !== 'object') return ''
+      if (compaction.status === 'done') {
+        const tokens = Number(compaction.tokens) || 0
+        return tokens > 0 ? COPY.taskCompactBadge.replace('{tokens}', tokens.toLocaleString('en-US')) : ''
+      }
+      if (compaction.status === 'failed') return COPY.taskCompactFailedBadge
+      return ''
+    }
+
+    /**
+     * The only task surface left in the browser: a dock button that shows the
+     * active card, can finish it with a handoff, and lists the read-only
+     * history. Creation and updates belong to the Agent tool; project memory is
+     * a plain file in the workspace.
+     */
+    function TaskDock(props) {
+      const { sessionId } = props
+      const [open, setOpen] = useState(false)
+      const [state, setState] = useState(null)
+      const [error, setError] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [nonce, setNonce] = useState(0)
+      const [expanded, setExpanded] = useState('')
+      const [pos, setPos] = useState(null)
+      const rootRef = useRef(null)
+      const buttonRef = useRef(null)
+
+      useEffect(() => {
+        setState(null)
+        setError(null)
+        setOpen(false)
+        setExpanded('')
+      }, [sessionId])
+
+      // A cheap poll keeps the active dot truthful while the popover is closed.
+      useEffect(() => {
+        if (!sessionId) return undefined
+        let alive = true
+        const pull = async () => {
+          try {
+            const value = await fetchTaskState(sessionId)
+            if (alive) {
+              setState(value)
+              setError(null)
+            }
+          } catch (cause) {
+            if (alive) setError(cause instanceof Error ? cause.message : String(cause))
+          }
+        }
+        pull()
+        const timer = window.setInterval(() => {
+          if (document.visibilityState === 'visible') pull()
+        }, 20000)
+        return () => {
+          alive = false
+          window.clearInterval(timer)
+        }
+      }, [sessionId, nonce])
+
+      useEffect(() => {
+        if (!open) return undefined
+        const onPointer = (event) => {
+          if (rootRef.current && !rootRef.current.contains(event.target)) {
+            setOpen(false)
+          }
+        }
+        const onKey = (event) => {
+          if (event.key === 'Escape') {
+            setOpen(false)
+          }
+        }
+        const onScroll = (event) => {
+          if (event.target instanceof Node && rootRef.current && rootRef.current.contains(event.target)) return
+          setOpen(false)
+        }
+        window.addEventListener('mousedown', onPointer)
+        window.addEventListener('keydown', onKey)
+        window.addEventListener('scroll', onScroll, true)
+        return () => {
+          window.removeEventListener('mousedown', onPointer)
+          window.removeEventListener('keydown', onKey)
+          window.removeEventListener('scroll', onScroll, true)
+        }
+      }, [open])
+
+      const tasks = state && Array.isArray(state.tasks) ? taskSorted(state.tasks) : []
+      const active = tasks.find((task) => task.id === state.activeTaskId && (task.status === 'active' || task.status === 'pending'))
+        || tasks.find((task) => task.status === 'active')
+        || tasks.find((task) => task.status === 'pending')
+        || null
+      const history = tasks.filter((task) => !active || task.id !== active.id)
+
+      const settings = {
+        turnConfirm: 'always',
+        autoCompact: true,
+        ...(state && state.settings && typeof state.settings === 'object' ? state.settings : {}),
+      }
+
+      const changeSettings = async (patch) => {
+        await mutate('settings', { settings: { ...settings, ...patch } })
+      }
+
+      const mutate = async (name, body) => {
+        if (busy || !sessionId) return undefined
+        setBusy(true)
+        setError(null)
+        try {
+          const value = await taskRequest(name, { sessionId, ...body })
+          if (value && (Array.isArray(value.tasks) || value.settings)) {
+            setState((previous) => {
+              const base = previous || {}
+              const next = Array.isArray(value.tasks) ? { ...base, ...value } : base
+              return value.settings ? { ...next, settings: value.settings } : next
+            })
+          }
+          setNonce((count) => count + 1)
+          return value
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : String(cause))
+          return undefined
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const toggle = () => {
+        if (open) {
+          setOpen(false)
+          return
+        }
+        const button = buttonRef.current
+        if (button) {
+          const rect = button.getBoundingClientRect()
+          const top = Math.round(rect.bottom + 6)
+          setPos({
+            top,
+            right: Math.round(Math.max(8, window.innerWidth - rect.right)),
+            maxHeight: Math.max(180, Math.round(window.innerHeight - top - 12)),
+          })
+        }
+        setNonce((count) => count + 1)
+        setOpen(true)
+      }
+
+      return h('div', { className: 'idea-taskdock', ref: rootRef },
+        h('button', {
+          type: 'button',
+          className: 'idea-btn idea-iconbtn idea-taskdock-btn',
+          ref: buttonRef,
+          title: COPY.taskDockHint,
+          'aria-label': COPY.taskDock,
+          'aria-expanded': open ? 'true' : 'false',
+          'data-active': active ? '' : undefined,
+          onClick: toggle,
+        },
+        h(Icon, { name: 'task' }),
+        active ? h('span', { className: 'idea-taskdock-dot', 'aria-hidden': 'true' }) : null),
+        open
+          ? h('div', {
+            className: 'idea-taskdock-pop',
+            role: 'dialog',
+            'aria-label': COPY.taskDock,
+            style: pos
+              ? { top: pos.top + 'px', right: pos.right + 'px', maxHeight: pos.maxHeight + 'px' }
+              : undefined,
+          },
+            h('div', { className: 'idea-taskdock-head' },
+              h('span', null, COPY.taskDock),
+              h('button', {
+                type: 'button',
+                className: 'idea-btn idea-taskdock-close',
+                title: COPY.taskCancel,
+                'aria-label': COPY.taskCancel,
+                onClick: () => setOpen(false),
+              }, '✕')),
+            error ? h('div', { className: 'idea-taskdock-error' }, error) : null,
+            state === null && !error ? h('div', { className: 'idea-note' }, COPY.loading) : null,
+            active
+              ? h('div', { className: 'idea-taskdock-current' },
+                h('div', { className: 'idea-taskdock-kicker' }, COPY.taskCurrent),
+                h('div', { className: 'idea-taskdock-title', title: active.title || COPY.taskUntitled },
+                  active.title || COPY.taskUntitled),
+                h('div', { className: 'idea-taskdock-meta' },
+                  h('span', { className: 'idea-task-status', 'data-status': active.status }, taskStatusLabel(active.status)),
+                  active.updatedAt ? h('span', null, COPY.taskUpdatedAt + ' ' + taskStamp(active.updatedAt)) : null),
+                active.status === 'pending'
+                  ? h('div', { className: 'idea-taskdock-pending' }, COPY.taskDockPendingHint)
+                  : h('div', { className: 'idea-taskdock-hint' }, COPY.taskDockCompleteHint))
+              : h('div', { className: 'idea-note' }, COPY.taskEmpty),
+            h('div', { className: 'idea-taskdock-history' },
+              h('div', { className: 'idea-taskdock-kicker' }, COPY.taskHistory),
+              history.length === 0
+                ? h('div', { className: 'idea-taskdock-empty' }, COPY.taskNoHistory)
+                : history.slice(0, 30).map((task) => h('div', { className: 'idea-taskdock-item', key: task.id },
+                  h('button', {
+                    type: 'button',
+                    className: 'idea-taskdock-rowmain',
+                    'aria-expanded': expanded === task.id ? 'true' : 'false',
+                    onClick: () => setExpanded(expanded === task.id ? '' : task.id),
+                },
+                h('span', { className: 'idea-taskdock-rowname' }, task.title || COPY.taskUntitled),
+                h('span', { className: 'idea-task-status', 'data-status': task.status }, taskStatusLabel(task.status)),
+                taskCompactBadge(task)
+                  ? h('span', { className: 'idea-taskdock-time' }, taskCompactBadge(task))
+                  : null,
+                h('span', { className: 'idea-taskdock-time' }, taskStamp(task.updatedAt))),
+                  task.status === 'paused'
+                    ? h('button', {
+                      type: 'button',
+                      className: 'idea-btn idea-taskdock-resume',
+                      disabled: busy,
+                      onClick: () => mutate('continue', { id: task.id }),
+                    }, COPY.taskResume)
+                    : null,
+                  expanded === task.id
+                    ? h('div', { className: 'idea-taskdock-handofftext' },
+                      task.handoff ? task.handoff : COPY.taskHandoffHint)
+                    : null))),
+            h('div', { className: 'idea-taskdock-settings' },
+              h('div', { className: 'idea-taskdock-kicker' }, COPY.settingsTitle),
+              h('label', { className: 'idea-taskdock-field' },
+                h('span', null, COPY.settingsTurnConfirm),
+                h('select', {
+                  value: settings.turnConfirm,
+                  disabled: busy,
+                  onChange: (change) => changeSettings({ turnConfirm: change.currentTarget.value }),
+                },
+                h('option', { value: 'always' }, COPY.settingsTurnConfirmAlways),
+                h('option', { value: 'tools' }, COPY.settingsTurnConfirmTools),
+                h('option', { value: 'off' }, COPY.settingsTurnConfirmOff))),
+              h('label', { className: 'idea-taskdock-check' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: settings.autoCompact !== false,
+                  disabled: busy,
+                  onChange: (change) => changeSettings({ autoCompact: change.currentTarget.checked }),
+                }),
+                h('span', null, COPY.settingsAutoCompact))),
+            h('div', { className: 'idea-taskdock-foot' },
+              h('span', null, COPY.taskMemoryFile),
+              h('span', null, COPY.taskDockHint)))
+          : null,
+      )
+    }
+
+    /* ── task confirmation bar ──────────────────────────────────────── */
+
+    /**
+     * Sits directly above the composer. The Agent only marks a task "pending";
+     * this bar is the one place where the user finalizes it. Confirming makes
+     * the Host write the auto summary and compact the session.
+     */
+    function TaskConfirmBar(props) {
+      const { sessionId } = props
+      const [state, setState] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(null)
+      const [watchId, setWatchId] = useState('')
+      const [notice, setNotice] = useState(null)
+
+      useEffect(() => {
+        setState(null)
+        setError(null)
+        setWatchId('')
+        setNotice(null)
+      }, [sessionId])
+
+      useEffect(() => {
+        if (!sessionId) return undefined
+        let alive = true
+        const pull = async () => {
+          try {
+            const value = await fetchTaskState(sessionId)
+            if (!alive) return
+            setState(value)
+            setError(null)
+          } catch (cause) {
+            if (alive) setError(cause instanceof Error ? cause.message : String(cause))
+          }
+        }
+        pull()
+        const timer = window.setInterval(() => {
+          if (document.visibilityState === 'visible') pull()
+        }, 2500)
+        return () => {
+          alive = false
+          window.clearInterval(timer)
+        }
+      }, [sessionId])
+
+      useEffect(() => {
+        if (!notice) return undefined
+        const timer = window.setTimeout(() => setNotice(null), 4200)
+        return () => window.clearTimeout(timer)
+      }, [notice])
+
+      const tasks = state && Array.isArray(state.tasks) ? taskSorted(state.tasks) : []
+      // A card only becomes confirmable after the Agent finished the reply that
+      // asks for confirmation; until then the bar stays out of the way.
+      const pending = tasks.find((task) => task.status === 'pending' && task.pendingReady === true) || null
+      const watched = watchId ? tasks.find((task) => task.id === watchId) || null : null
+      const compaction = watched && watched.compaction && typeof watched.compaction === 'object'
+        ? watched.compaction
+        : null
+      const phase = compaction && typeof compaction.status === 'string' ? compaction.status : ''
+
+      // A finished task whose automatic compaction is still unfinished keeps a
+      // bar across reloads, so "重试压缩" does not disappear with the page.
+      const newest = tasks[0] || null
+      const recoverable = !watchId
+        && newest
+        && newest.status === 'done'
+        && newest.compaction
+        && typeof newest.compaction === 'object'
+        && ['failed', 'queued', 'waiting', 'running'].includes(newest.compaction.status)
+        && Date.now() - (Date.parse(String(newest.updatedAt || '')) || 0) < 2 * 60 * 60 * 1000
+        ? newest
+        : null
+      const recoverableKey = recoverable ? `${recoverable.id}:${recoverable.compaction.status}` : ''
+
+      useEffect(() => {
+        if (recoverable) setWatchId(recoverable.id)
+      }, [recoverableKey])
+
+      useEffect(() => {
+        if (!watched || watched.status !== 'done' || (phase !== 'done' && phase !== '')) return undefined
+        const timer = window.setTimeout(() => {
+          setWatchId('')
+          setNotice(null)
+        }, 5000)
+        return () => window.clearTimeout(timer)
+      }, [watchId, watched ? watched.status : '', phase])
+
+      const mutate = async (name, body) => {
+        if (busy || !sessionId) return null
+        setBusy(true)
+        setError(null)
+        try {
+          const value = await taskRequest(name, { sessionId, ...body })
+          if (value && Array.isArray(value.tasks)) setState(value)
+          return value
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : String(cause))
+          return null
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const confirmTask = async (task) => {
+        const value = await mutate('complete', { id: task.id })
+        if (value) setWatchId(task.id)
+      }
+
+      const rejectTask = async (task) => {
+        const value = await mutate('reject', { id: task.id })
+        if (value) {
+          setWatchId('')
+          const discarded = value.task && value.task.discarded === true
+          setNotice({ tone: 'ok', text: discarded ? COPY.taskConfirmClosed : COPY.taskConfirmRejected })
+        }
+      }
+
+      const retryCompaction = async (task) => {
+        const value = await mutate('compact', { id: task.id })
+        if (value) setWatchId(task.id)
+      }
+
+      let bar = null
+      if (pending) {
+        bar = {
+          tone: 'pending',
+          title: COPY.taskConfirmTitle.replace('{title}', pending.title || COPY.taskUntitled),
+          sub: pending.auto === true ? COPY.taskConfirmBodyAuto : COPY.taskConfirmBody,
+          actions: [
+            h('button', {
+              type: 'button',
+              className: 'idea-btn idea-btn-primary',
+              disabled: busy,
+              onClick: () => confirmTask(pending),
+            }, busy ? COPY.loading : COPY.taskConfirmYes),
+            h('button', {
+              type: 'button',
+              className: 'idea-btn',
+              disabled: busy,
+              onClick: () => rejectTask(pending),
+            }, COPY.taskConfirmNo),
+          ],
+        }
+      } else if (watched && watched.status === 'done') {
+        if (phase === 'done' || !compaction) {
+          bar = {
+            tone: 'ok',
+            title: compaction ? COPY.taskConfirmDone : COPY.taskConfirmFinished,
+            sub: compaction && compaction.message ? compaction.message : '',
+          }
+        } else if (phase === 'failed') {
+          bar = {
+            tone: 'warn',
+            title: COPY.taskConfirmFailed.replace('{message}', (compaction && compaction.message) || ''),
+            sub: '',
+            actions: [
+              h('button', {
+                type: 'button',
+                className: 'idea-btn',
+                disabled: busy,
+                onClick: () => retryCompaction(watched),
+              }, COPY.taskConfirmRetry),
+              h('button', {
+                type: 'button',
+                className: 'idea-btn',
+                disabled: busy,
+                onClick: () => { setWatchId(''); setNotice(null) },
+              }, COPY.taskConfirmDismiss),
+            ],
+          }
+        } else {
+          bar = {
+            tone: 'busy',
+            title: COPY.taskConfirmWorking,
+            sub: compaction && compaction.message ? compaction.message : '',
+          }
+        }
+      } else if (notice) {
+        bar = { tone: notice.tone || 'ok', title: notice.text, sub: '' }
+      } else if (error) {
+        bar = { tone: 'warn', title: COPY.taskConfirmError + '：' + error, sub: '' }
+      }
+
+      if (!bar) return null
+      return h('div', {
+        className: 'idea-taskconfirm',
+        'data-tone': bar.tone,
+        role: 'region',
+        'aria-live': 'polite',
+        'aria-label': COPY.taskUntitled,
+      },
+        h('div', { className: 'idea-taskconfirm-text' },
+          h('div', { className: 'idea-taskconfirm-title' }, bar.title),
+          bar.sub ? h('div', { className: 'idea-taskconfirm-sub' }, bar.sub) : null,
+          pending && error ? h('div', { className: 'idea-taskconfirm-error' }, error) : null),
+        bar.actions && bar.actions.length > 0
+          ? h('div', { className: 'idea-taskconfirm-actions' }, bar.actions)
           : null,
       )
     }
@@ -4186,6 +4744,13 @@ window.__ModuleLoader__.load({
   opacity: 1; color: #d99b3f;
 }
 #idea-shell-root .idea-btn[data-dirty]:not(:disabled):hover { background: color-mix(in srgb, #d99b3f 16%, transparent); }
+#idea-shell-root .idea-btn-primary {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #b0742a) 42%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-brand-primary, #b0742a) 88%, currentColor);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary, #b0742a) 12%, transparent);
+  opacity: .96;
+}
+#idea-shell-root .idea-btn-primary:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #b0742a) 20%, transparent); }
 #idea-shell-root .idea-tabs {
   display: flex; align-items: center; gap: 1px; padding: 2px;
   border-radius: 6px; background: color-mix(in srgb, currentColor 6%, transparent);
@@ -4453,6 +5018,158 @@ window.__ModuleLoader__.load({
 #idea-shell-root .idea-history-more {
   flex: 0 0 auto; margin: 6px 10px 10px; width: calc(100% - 20px);
 }
+#idea-shell-root .idea-taskdock { position: relative; flex: 0 0 auto; display: flex; }
+#idea-shell-root .idea-taskdock-btn { position: relative; }
+#idea-shell-root .idea-taskdock-btn[data-active] {
+  color: color-mix(in srgb, #b0742a 86%, currentColor);
+}
+#idea-shell-root .idea-taskdock-dot {
+  position: absolute; top: 4px; right: 4px; width: 5px; height: 5px; border-radius: 50%;
+  background: #d99b3f; box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base, #fff);
+}
+#idea-shell-root .idea-taskdock-pop {
+  position: fixed; z-index: 60; width: 330px;
+  display: flex; flex-direction: column; overflow: hidden;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 9px; background: var(--dsw-alias-bg-base, #fff);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .18);
+  font-size: 12px;
+}
+#idea-shell-root .idea-taskdock-head {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 8px 10px; font-weight: 600;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+}
+#idea-shell-root .idea-taskdock-close { padding: 1px 6px; font-size: 11px; }
+#idea-shell-root .idea-taskdock-error {
+  flex: 0 0 auto; padding: 6px 10px; color: #d05a5a;
+  background: color-mix(in srgb, #d05a5a 7%, transparent);
+}
+#idea-shell-root .idea-taskdock-current { flex: 0 0 auto; padding: 9px 10px; }
+#idea-shell-root .idea-taskdock-kicker {
+  margin-bottom: 5px; font-size: 10px; letter-spacing: .05em; text-transform: uppercase; opacity: .55;
+}
+#idea-shell-root .idea-taskdock-title { font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+#idea-shell-root .idea-taskdock-meta {
+  display: flex; align-items: center; gap: 8px; margin-top: 6px;
+  font-size: 10.5px; opacity: .6;
+}
+#idea-shell-root .idea-taskdock-complete { margin-top: 8px; }
+#idea-shell-root .idea-taskdock-confirmbox { margin-top: 9px; }
+#idea-shell-root .idea-taskdock-confirm { display: flex; gap: 6px; margin-top: 7px; }
+#idea-shell-root .idea-taskdock-input {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 52px;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 5px; background: transparent; color: inherit;
+  font: inherit; font-size: 11.5px; line-height: 1.55; padding: 5px 7px; outline: none;
+}
+#idea-shell-root .idea-taskdock-input:focus {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #b0742a) 55%, transparent);
+}
+#idea-shell-root .idea-taskdock-hint {
+  margin-top: 5px; font-size: 10.5px; line-height: 1.5; opacity: .52;
+}
+#idea-shell-root .idea-taskdock-history {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  padding: 8px 10px 10px; border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+}
+#idea-shell-root .idea-taskdock-empty { font-size: 11.5px; opacity: .5; }
+#idea-shell-root .idea-taskdock-item {
+  padding: 5px 0; border-bottom: 1px solid color-mix(in srgb, currentColor 6%, transparent);
+}
+#idea-shell-root .idea-taskdock-item:last-child { border-bottom: 0; }
+#idea-shell-root .idea-taskdock-rowmain {
+  appearance: none; display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 2px 0; border: 0; background: none; color: inherit;
+  font: inherit; text-align: left; cursor: pointer; min-width: 0;
+}
+#idea-shell-root .idea-taskdock-rowmain:hover { color: color-mix(in srgb, currentColor 82%, transparent); }
+#idea-shell-root .idea-taskdock-rowname {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#idea-shell-root .idea-taskdock-time { flex: 0 0 auto; font-size: 10px; opacity: .45; }
+#idea-shell-root .idea-taskdock-resume { margin-top: 4px; padding: 2px 8px; font-size: 11px; }
+#idea-shell-root .idea-taskdock-handofftext {
+  margin-top: 5px; max-height: 160px; overflow: auto; padding: 6px 7px; border-radius: 5px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  font-size: 10.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+#idea-shell-root .idea-taskdock-foot {
+  flex: 0 0 auto; display: flex; flex-direction: column; gap: 2px;
+  padding: 7px 10px; font-size: 10px; opacity: .45;
+  border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+#idea-shell-root .idea-taskdock-settings {
+  flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border-top: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+}
+#idea-shell-root .idea-taskdock-field {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 11px;
+}
+#idea-shell-root .idea-taskdock-field select {
+  max-width: 62%; padding: 2px 4px; border-radius: 5px; font: inherit; font-size: 11px;
+  color: inherit; background: transparent;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+}
+#idea-shell-root .idea-taskdock-field select:disabled { opacity: .5; }
+#idea-shell-root .idea-taskdock-check {
+  display: flex; align-items: center; gap: 6px; font-size: 11px; cursor: pointer;
+}
+#idea-shell-root .idea-taskdock-check input { accent-color: var(--dsw-alias-brand-primary, #b0742a); }
+#idea-shell-root .idea-task-status {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 8px; font-size: 10px; line-height: 1.5;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+#idea-shell-root .idea-task-status[data-status="paused"] {
+  color: #d99b3f; background: color-mix(in srgb, #d99b3f 13%, transparent);
+}
+#idea-shell-root .idea-task-status[data-status="pending"] {
+  color: #4a79c0; background: color-mix(in srgb, #4a79c0 13%, transparent);
+}
+#idea-shell-root .idea-task-status[data-status="done"] {
+  color: #6d8a45; background: color-mix(in srgb, #6d8a45 13%, transparent);
+}
+#idea-shell-root .idea-taskdock-pending {
+  margin-top: 8px; padding: 6px 8px; border-radius: 5px;
+  font-size: 10.5px; line-height: 1.55;
+  color: #4a79c0; background: color-mix(in srgb, #4a79c0 9%, transparent);
+}
+
+/* task confirmation bar above the composer */
+#idea-shell-root .idea-taskconfirm {
+  display: flex; align-items: center; gap: 10px; margin: 0 0 8px;
+  padding: 8px 10px; border-radius: 8px; font-size: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  background: color-mix(in srgb, currentColor 3%, transparent);
+}
+#idea-shell-root .idea-taskconfirm[data-tone="pending"] {
+  border-color: color-mix(in srgb, #4a79c0 38%, transparent);
+  background: color-mix(in srgb, #4a79c0 8%, transparent);
+}
+#idea-shell-root .idea-taskconfirm[data-tone="busy"] {
+  border-color: color-mix(in srgb, #d99b3f 38%, transparent);
+  background: color-mix(in srgb, #d99b3f 9%, transparent);
+}
+#idea-shell-root .idea-taskconfirm[data-tone="ok"] {
+  border-color: color-mix(in srgb, #6d8a45 38%, transparent);
+  background: color-mix(in srgb, #6d8a45 9%, transparent);
+}
+#idea-shell-root .idea-taskconfirm[data-tone="warn"] {
+  border-color: color-mix(in srgb, #d05a5a 38%, transparent);
+  background: color-mix(in srgb, #d05a5a 8%, transparent);
+}
+#idea-shell-root .idea-taskconfirm-text { flex: 1 1 auto; min-width: 0; }
+#idea-shell-root .idea-taskconfirm-title {
+  font-weight: 600; line-height: 1.45; overflow-wrap: anywhere;
+}
+#idea-shell-root .idea-taskconfirm-sub {
+  margin-top: 2px; font-size: 10.5px; line-height: 1.5;
+  color: color-mix(in srgb, currentColor 55%, transparent);
+}
+#idea-shell-root .idea-taskconfirm-error { margin-top: 3px; font-size: 10.5px; color: #d05a5a; }
+#idea-shell-root .idea-taskconfirm-actions { flex: 0 0 auto; display: flex; gap: 6px; }
+#idea-shell-root .idea-task-complete .idea-task-input { min-height: 130px; }
 #idea-shell-root .idea-tree {
   flex: 1 1 auto; min-height: 0; overflow: auto; font-size: 12.5px;
 }
@@ -5442,6 +6159,16 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
           id: 'idea-eye-care',
           order: 40,
         }, EyeCarePill)), 'idea-shell: eye-care pill')
+
+        // The Agent's "complete" request only marks a task pending; this bar
+        // above the composer is where the user finalizes it. Confirming also
+        // starts the Host-side auto summary + session compaction.
+        ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock',
+          id: 'idea-task-confirm',
+          order: 15,
+          inject: (ownerSessionId) => ({ sessionId: ownerSessionId }),
+        }, TaskConfirmBar)), 'idea-shell: task confirmation bar')
 
         ctx.effect(() => {
           const presenterEffect = (() => {
@@ -6438,6 +7165,7 @@ body[data-ds-dark-theme] #idea-shell-root .tok-a { color: #79c0ff; }
                   onSwitch: switchSession,
                   onRemoved: hideSessionTab,
                 }),
+                sessionId ? h(TaskDock, { key: 'taskdock:' + sessionId, sessionId }) : null,
                 h('button', {
                   type: 'button',
                   className: 'idea-btn idea-iconbtn',
