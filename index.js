@@ -1442,7 +1442,7 @@ async function writeCompactionDiag(info) {
 }
 
 /** Record why no compaction door opened; the message stays short for the bar. */
-function collectCompactionDiag(agent, compaction, commands, door) {
+async function collectCompactionDiag(agent, compaction, commands, door) {
   const diag = {
     at: new Date().toISOString(),
     door: door || '',
@@ -1482,6 +1482,63 @@ function collectCompactionDiag(agent, compaction, commands, door) {
   } catch (cause) {
     diag.agentKeys = String(cause)
   }
+  try {
+    const store = ctx && ctx.reflect && ctx.reflect.store
+    const names = new Set()
+    const symbols = store ? Object.getOwnPropertySymbols(store) : []
+    for (const key of symbols) {
+      const impl = store[key]
+      if (impl && impl.name) names.add(impl.name)
+    }
+    diag.storeSize = symbols.length
+    diag.services = [...names].sort().slice(0, 80)
+  } catch (cause) {
+    diag.storeSize = `error: ${cause && cause.message ? cause.message : cause}`
+  }
+  try {
+    diag.compactionImpls = publishedServices('compaction').map((item) => ({
+      active: item.active,
+      fiber: item.fiber,
+      compactNow: typeof (item.value && item.value.compactNow),
+    }))
+  } catch (cause) {
+    diag.compactionImpls = String(cause)
+  }
+  try {
+    diag.presets = Boolean(agentPresetsService)
+    const scoped = agentPresetsService && typeof agentPresetsService.serviceFor === 'function'
+      ? agentPresetsService.serviceFor(agent, 'compaction')
+      : undefined
+    diag.presetServiceFor = scoped ? `service(compactNow=${typeof scoped.compactNow})` : String(scoped)
+  } catch (cause) {
+    diag.presetServiceFor = `error: ${cause && cause.message ? cause.message : cause}`
+  }
+  try {
+    diag.agentScope = agent && agent.ctx
+      ? Object.getOwnPropertySymbols(agent.ctx).map((symbol) => String(symbol)).slice(0, 20)
+      : null
+  } catch (cause) {
+    diag.agentScope = String(cause)
+  }
+  try {
+    if (agentPresetsService && typeof agentPresetsService.inspectCompositions === 'function') {
+      const compositions = agentPresetsService.inspectCompositions(agent.ctx)
+      diag.compositions = compositions.map((item) => {
+        const names = Array.isArray(item.modules)
+          ? item.modules.map((module) => module && module.moduleName).filter(Boolean)
+          : []
+        return {
+          id: item.id,
+          modules: names.length,
+          hasCompaction: names.includes('@deepseek-ai/dsh-compaction-basic'),
+          hasCommand: names.includes('@deepseek-ai/dsh-command-compact'),
+          leakedServices: item.leakedServices,
+        }
+      })
+    }
+  } catch (cause) {
+    diag.compositions = `error: ${cause && cause.message ? cause.message : cause}`
+  }
   return diag
 }
 
@@ -1504,10 +1561,11 @@ async function compactSession({ agent, compaction, commands, signal, door }) {
     : undefined
   const result = settled && settled.result ? settled.result : null
   if (!result) {
-    const diag = collectCompactionDiag(agent, compaction, commands, door)
+    const diag = await collectCompactionDiag(agent, compaction, commands, door)
     await writeCompactionDiag(diag)
+    const impls = Array.isArray(diag.compactionImpls) ? diag.compactionImpls.length : 0
     const found = Array.isArray(diag.names) ? diag.names.slice(0, 8).join(',') : String(diag.names)
-    const error = new Error(`会话的压缩后端没有就绪（已尝试 preset/scan/agent/root；诊断写入 compaction-diag.json，可用=${found || '无'}）`)
+    const error = new Error(`会话的压缩后端没有就绪（已尝试 preset/scan/agent/store/root，找到 ${impls} 个 compaction 实现；诊断写入 compaction-diag.json，命令=${found || '无'}）`)
     error.code = 'no-backend'
     throw error
   }
@@ -1878,6 +1936,46 @@ export function apply(ctx) {
     }
   }
 
+  /**
+   * Every implementation one service name has, anywhere in the runtime store.
+   *
+   * `ctx.reflect.store` is one table shared by every scope, and `provide()`
+   * writes into it under the provider's isolation label. An `isolate` realm
+   * (which is how the shipped presets mount compaction) therefore publishes
+   * here while staying invisible to name lookups from outside that realm. The
+   * registry's scope bindings normally reach it; this scan is the door that
+   * still works when the binding is missing, and it is what tells a failure
+   * apart from an absent backend.
+   */
+  function publishedServices(name) {
+    const found = []
+    try {
+      const store = ctx && ctx.reflect && ctx.reflect.store
+      if (!store) return found
+      for (const key of Object.getOwnPropertySymbols(store)) {
+        const impl = store[key]
+        if (!impl || impl.name !== name || !impl.value) continue
+        const fiber = impl.ctx && impl.ctx.fiber
+        found.push({
+          value: impl.value,
+          active: !fiber || fiber.state === 2,
+          fiber: fiber ? String(fiber.name || '') : '',
+        })
+      }
+    } catch (cause) {
+      return found
+    }
+    return found
+  }
+
+  /** The best published implementation of one service, active providers first. */
+  function findPublishedService(name) {
+    const found = publishedServices(name)
+    const active = found.filter((item) => item.active)
+    const pick = (active.length > 0 ? active : found)[0]
+    return pick ? pick.value : undefined
+  }
+
   /** Every door into one agent's own composition, cheapest first. */
   function compactionDoors(agent) {
     const doors = []
@@ -1888,6 +1986,7 @@ export function apply(ctx) {
     })
     doors.push(() => findScopedService(agent, 'compaction'))
     doors.push(() => (agent && agent.ctx ? agent.ctx.compaction : undefined))
+    doors.push(() => findPublishedService('compaction'))
     doors.push(() => compactionService)
     return doors
   }
@@ -1899,7 +1998,7 @@ export function apply(ctx) {
    * can say which of them was tried.
    */
   function resolveCompaction(agent) {
-    const names = ['preset', 'scan', 'agent', 'root']
+    const names = ['preset', 'scan', 'agent', 'store', 'root']
     const doors = compactionDoors(agent)
     for (let index = 0; index < doors.length; index += 1) {
       try {

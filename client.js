@@ -3073,12 +3073,17 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(null)
       const [watchId, setWatchId] = useState('')
       const [notice, setNotice] = useState(null)
+      // Dismissing the failure bar must survive the recovery effect below: that
+      // effect re-arms `watchId` as soon as it is cleared, so the "知道了"
+      // click has to remember which phase it acknowledged.
+      const [dismissed, setDismissed] = useState('')
 
       useEffect(() => {
         setState(null)
         setError(null)
         setWatchId('')
         setNotice(null)
+        setDismissed('')
       }, [sessionId])
 
       useEffect(() => {
@@ -3123,7 +3128,11 @@ window.__ModuleLoader__.load({
       // A finished task whose automatic compaction is still unfinished keeps a
       // bar across reloads, so "重试压缩" does not disappear with the page.
       const newest = tasks[0] || null
+      const newestKey = newest && newest.compaction && typeof newest.compaction === 'object'
+        ? `${newest.id}:${newest.compaction.status}`
+        : ''
       const recoverable = !watchId
+        && newestKey !== dismissed
         && newest
         && newest.status === 'done'
         && newest.compaction
@@ -3132,7 +3141,7 @@ window.__ModuleLoader__.load({
         && Date.now() - (Date.parse(String(newest.updatedAt || '')) || 0) < 2 * 60 * 60 * 1000
         ? newest
         : null
-      const recoverableKey = recoverable ? `${recoverable.id}:${recoverable.compaction.status}` : ''
+      const recoverableKey = recoverable ? newestKey : ''
 
       useEffect(() => {
         if (recoverable) setWatchId(recoverable.id)
@@ -3226,7 +3235,11 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'idea-btn',
                 disabled: busy,
-                onClick: () => { setWatchId(''); setNotice(null) },
+                onClick: () => {
+                  setDismissed(`${watched.id}:${phase}`)
+                  setWatchId('')
+                  setNotice(null)
+                },
               }, COPY.taskConfirmDismiss),
             ],
           }
