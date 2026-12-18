@@ -1442,8 +1442,21 @@ async function writeCompactionDiag(info) {
   }
 }
 
+/** Runtime-owned references for compaction diagnostics (set inside apply()). */
+let compactionProbe = null
+
+async function writeCompactionProbe(info) {
+  try {
+    await fsp.mkdir(dirname(TASK_STORE), { recursive: true })
+    await fsp.writeFile(join(dirname(TASK_STORE), 'compaction-probe.json'), JSON.stringify(info, null, 2), 'utf8')
+  } catch (cause) {
+    console.warn('[idea-shell] could not write compaction probe:', cause)
+  }
+}
+
 /** Record why no compaction door opened; the message stays short for the bar. */
 async function collectCompactionDiag(agent, compaction, commands, door) {
+  const probe = compactionProbe || {}
   const diag = {
     at: new Date().toISOString(),
     door: door || '',
@@ -1484,7 +1497,7 @@ async function collectCompactionDiag(agent, compaction, commands, door) {
     diag.agentKeys = String(cause)
   }
   try {
-    const store = ctx && ctx.reflect && ctx.reflect.store
+    const store = probe.ctx && probe.ctx.reflect && probe.ctx.reflect.store
     const names = new Set()
     const symbols = store ? Object.getOwnPropertySymbols(store) : []
     for (const key of symbols) {
@@ -1497,7 +1510,7 @@ async function collectCompactionDiag(agent, compaction, commands, door) {
     diag.storeSize = `error: ${cause && cause.message ? cause.message : cause}`
   }
   try {
-    diag.compactionImpls = publishedServices('compaction').map((item) => ({
+    diag.compactionImpls = (probe.publishedServices ? probe.publishedServices('compaction') : []).map((item) => ({
       active: item.active,
       fiber: item.fiber,
       compactNow: typeof (item.value && item.value.compactNow),
@@ -1506,11 +1519,15 @@ async function collectCompactionDiag(agent, compaction, commands, door) {
     diag.compactionImpls = String(cause)
   }
   try {
-    diag.presets = Boolean(agentPresetsService)
-    const scoped = agentPresetsService && typeof agentPresetsService.serviceFor === 'function'
-      ? agentPresetsService.serviceFor(agent, 'compaction')
+    const presets = probe.agentPresetsService
+    diag.presets = Boolean(presets)
+    const scoped = presets && typeof presets.serviceFor === 'function'
+      ? presets.serviceFor(agent, 'compaction')
       : undefined
     diag.presetServiceFor = scoped ? `service(compactNow=${typeof scoped.compactNow})` : String(scoped)
+    diag.composedPreset = presets && typeof presets.composedPreset === 'function'
+      ? presets.composedPreset(agent && agent.ctx)
+      : null
   } catch (cause) {
     diag.presetServiceFor = `error: ${cause && cause.message ? cause.message : cause}`
   }
@@ -1522,8 +1539,9 @@ async function collectCompactionDiag(agent, compaction, commands, door) {
     diag.agentScope = String(cause)
   }
   try {
-    if (agentPresetsService && typeof agentPresetsService.inspectCompositions === 'function') {
-      const compositions = agentPresetsService.inspectCompositions(agent.ctx)
+    const presets = probe.agentPresetsService
+    if (presets && typeof presets.inspectCompositions === 'function') {
+      const compositions = presets.inspectCompositions(agent.ctx)
       diag.compositions = compositions.map((item) => {
         const names = Array.isArray(item.modules)
           ? item.modules.map((module) => module && module.moduleName).filter(Boolean)
@@ -1536,9 +1554,28 @@ async function collectCompactionDiag(agent, compaction, commands, door) {
           leakedServices: item.leakedServices,
         }
       })
+      diag.retainedCompositions = presets.inspectCompositions().map((item) => ({
+        id: item.id,
+        modules: Array.isArray(item.modules) ? item.modules.length : 0,
+        leakedServices: item.leakedServices,
+      }))
     }
   } catch (cause) {
     diag.compositions = `error: ${cause && cause.message ? cause.message : cause}`
+  }
+  try {
+    const doors = probe.doors ? probe.doors(agent) : []
+    const names = ['preset', 'scan', 'agent', 'store', 'root']
+    diag.doorAttempts = doors.map((read, index) => {
+      try {
+        const value = read()
+        return { name: names[index] || String(index), found: Boolean(value), compactNow: typeof (value && value.compactNow) }
+      } catch (cause) {
+        return { name: names[index] || String(index), error: cause && cause.message ? cause.message : String(cause) }
+      }
+    })
+  } catch (cause) {
+    diag.doorAttempts = `error: ${cause && cause.message ? cause.message : cause}`
   }
   return diag
 }
@@ -1604,10 +1641,22 @@ async function runTaskCompaction({ sessionId, taskId, agent, resolveAgent, resol
       live = currentAgent() || live
       await recordTaskCompaction(sessionId, taskId, { status: 'running', message: '正在总结并压缩会话' })
       const resolved = resolveCompaction(live)
+      const commands = resolveCommands(live)
+      try {
+        await writeCompactionProbe({
+          sessionId,
+          taskId,
+          attempt: attempts,
+          agentId: live.id,
+          ...(await collectCompactionDiag(live, resolved && resolved.service, commands, resolved && resolved.door)),
+        })
+      } catch (cause) {
+        console.warn('[idea-shell] could not collect compaction probe:', cause)
+      }
       const outcome = await compactSession({
         agent: live,
         compaction: resolved && resolved.service,
-        commands: resolveCommands(live),
+        commands,
         signal,
         door: resolved && resolved.door,
       })
@@ -2027,6 +2076,15 @@ export function apply(ctx, config) {
       // Fall through to the profile-level registry.
     }
     return commandsService
+  }
+
+  // Some services are only bound after the plugin's async inject callbacks.
+  // Keep the apply()-owned slots themselves, not their values at this moment.
+  compactionProbe = {
+    ctx,
+    publishedServices,
+    get agentPresetsService() { return agentPresetsService },
+    doors: compactionDoors,
   }
 
   /** Start "自动压缩" once per confirmed task; every phase lands on the card. */
