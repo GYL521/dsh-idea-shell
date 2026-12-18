@@ -49,6 +49,27 @@
 
 旧版本没有 Host 策略，仅升级界面文件不会获得该行为。
 
+## 原始推理档位（可选）
+
+DSH 的模型菜单对内置的 DeepSeek 路由 id（`deepseek-official`、`deepseek-account`）会隐藏 `off` 档，所以输入框上方只剩 Low / High / Max。这条路由本身是支持 `off` 的（会发送 `thinking: { type: "disabled" }`）。
+
+在插件条目的 `config.nativeReasoning` 里打开下面这段，插件会在 Host 侧注册一条**透传路由**，把上游路由的模型和原始档位（Off / Low / High / Max）原样暴露出来：
+
+```yaml
+- id: idea-shell
+  name: dsh-idea-shell
+  config:
+    nativeReasoning:
+      provider: deepseek-native          # 新路由 id，不能与已有路由重名
+      displayName: DeepSeek（原始推理档位） # 模型菜单里的分组标题
+      upstream: deepseek-official        # 透传目标路由
+```
+
+- 只新增一条路由，不修改、不替换上游路由；请求体、凭据、流式协议、图片处理、重试策略全部由上游适配器负责，本插件不重写任何请求。
+- 上游路由不存在时不注册（其它设备没配 DeepSeek 路由也安全）；路由 id 重复时注册失败只告警，不影响启动。
+- 菜单里选新分组的模型后即生效；不限定时保持 DSH 原生三档。
+- 因为请求换了路由 id，DSH 会丢掉历史 assistant 消息的 provider 回放状态（`replayState`），请求仍完全正确，只是少了一点上游缓存复用。
+
 ## 安装
 
 > 全新 CLI profile 还需要 `@deepseek-ai/dsh-web-app` 才有 Web UI；DSH Desktop 的 profile 已自带，无需额外安装。
@@ -83,6 +104,7 @@ dsh plugin --profile <你的 profile> add https://github.com/GYL521/dsh-idea-she
 
 - Host 侧注册 `/idea-shell/api/*` 路由，并监听 `agent/created` 与 `session/event` 以执行速度优先策略，以及在 Agent 创建/DSH 原生压缩完成时注入任务卡。路由读取/写入/删除限制在当前会话工作区内，写请求要求同源；Git 页的常规路由只执行 `git status`、`git log`、`git show` 等只读命令；Git 回滚是用户明确确认后的单文件操作；文件保存和删除通过 Host 路由写回当前工作区，删除只支持工作区内的单个文件且需在文件树右键确认，不提供目录删除；任务数据保存在 Host 用户目录 `~/.dsh/idea-shell/tasks.json`，任务入口只读取任务数据，完成确认/退回/重试压缩走 `/idea-shell/api/tasks/complete|reject|compact`（`continue` 仍用于恢复暂停任务）。用户确认完成后，Host 压缩当前会话：Agent 忙碌时等待空闲并按 1.5 秒重试（最长约 3 分钟），压缩阶段（等待/进行/完成/失败）写回任务卡。压缩服务由 DSH 按会话挂载、在 preset 分组内隔离（`isolate.compaction`），profile 级插件直接 `get`/`inject` 读不到，因此通过 preset 注册表的 `serviceFor(agent, 'compaction')` 取该会话自己的压缩服务；取不到时依次退回扫描该 Agent 子树、扫描运行时服务表（`isolate` 只影响按名解析，`provide` 仍写进所有作用域共享的 store，隔离分组里的实现能在这里找到）、根级压缩后端，并用共享命令表里的 `/compact` 兜底（同一份实现，结果带回压缩 token 数）。都拿不到时只记录失败并写 `~/.dsh/idea-shell/compaction-diag.json`（含 store 服务名、compaction 实现数量与 preset 组合诊断），不抛异常，界面可重试。项目记忆读写工作区内的 `.dsh/idea-shell/memory.md`，注入内容是任务卡与项目记忆，不执行命令，也不会自动 commit/push。外部 wire 级压缩器（如 `billion-context`）的压缩不触发本插件事件，压缩后可在对话里让助手用 `inject` 动作重新注入。
 - 速度优先策略只修改当前会话的 `reasoningEffort`，不切换 provider/model，不写入用户级的模型默认值或 `AGENTS.md`。
+- 原始推理档位（开启时）只在 Host 侧用 `llm.registerAdapter` 注册一条透传路由，不替换上游路由；该路由不新增网络请求，所有调用都交给上游适配器。
 - 没有外部网络请求，没有构建脚本，没有原生依赖。
 
 ## 开发
@@ -91,6 +113,7 @@ dsh plugin --profile <你的 profile> add https://github.com/GYL521/dsh-idea-she
 
 - `index.js`：Host 半部分（写文件、删除文件、Git 状态/历史/回滚路由、任务卡存储/注入/模型工具与项目记忆文件）。
 - `speed-policy.js`：Host 侧速度优先策略（锁定 `low`、生命周期监听、模型能力校验）。
+- `native-reasoning.js`：可选的推理档位透传路由（把指定上游路由的模型与原始档位原样暴露，调用全部转发给上游适配器）。
 - `client.js`：Web 客户端（布局、文件树、编辑器、Markdown、Git 页、任务弹层、护眼）。
 - `cordis.patch.yml`：禁用 `ui-layout` 并插入本插件。
 

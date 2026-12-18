@@ -6,3 +6,12 @@
 - insert:
     - id: idea-shell
       name: dsh-idea-shell
+      config:
+        # The composer menu hides `off` for the built-in DeepSeek route ids, so
+        # this registers a second route that re-exposes the route's own levels
+        # (Off / Low / High / Max) and forwards every call to the upstream one.
+        # Leave it out to keep the stock three-level menu.
+        nativeReasoning:
+          provider: deepseek-native
+          displayName: DeepSeek（原始推理档位）
+          upstream: deepseek-official

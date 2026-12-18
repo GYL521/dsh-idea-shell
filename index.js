@@ -58,6 +58,7 @@ import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep, dirname, basename } from 'node:path'
 import { installSpeedFirstPolicy } from './speed-policy.js'
+import { installNativeReasoningRoute } from './native-reasoning.js'
 
 const PREFIX = '/idea-shell/api'
 /** Diagnostic trail for the Explorer launch; safe to delete. */
@@ -1794,8 +1795,9 @@ function taskToolDefinition(resolveRoot, scheduleCompaction) {
   }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config) {
   installSpeedFirstPolicy(ctx)
+  installNativeReasoningRoute(ctx, config && config.nativeReasoning)
 
   let agentsService
   /**
