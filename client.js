@@ -222,15 +222,14 @@ window.__ModuleLoader__.load({
       taskDockPendingHint: '任务已做完，等待你在输入框上方确认；确认后才会正式完成。',
       taskDockCompleteHint: '助手结束任务时会在输入框上方请求你确认完成。',
       taskConfirmTitle: '任务「{title}」做完了吗？',
-      taskConfirmBody: '只有点「已完成」才会正式收尾；确认后会自动生成交接摘要并压缩会话上下文。',
-      taskConfirmBodyAuto: '这一轮工作做完了吗？点「已完成」会记录一张任务卡并压缩会话；点「还没完成」只关掉本次提示。',
+      taskConfirmBody: '只有点「已完成」才会正式收尾；确认后会自动生成交接摘要并压缩会话上下文。点「还没完成」或直接继续下一轮，当前任务会保持进行中。',
+      taskConfirmBodyAuto: '这一轮工作做完了吗？点「已完成」会记录一张任务卡并压缩会话；点「还没完成」或直接继续下一轮，会沿用当前任务，不会新开任务。',
       taskConfirmYes: '已完成',
       taskConfirmNo: '还没完成',
       taskConfirmWorking: '正在总结并压缩会话…',
       taskConfirmDone: '已完成，会话已压缩',
       taskConfirmFinished: '已完成',
-      taskConfirmRejected: '已回到进行中',
-      taskConfirmClosed: '已关闭本次确认提示',
+      taskConfirmRejected: '还没完成，已回到进行中',
       taskConfirmFailed: '已完成，但压缩失败：{message}',
       taskConfirmRetry: '重试压缩',
       taskCompactBadge: '已压缩 {tokens} tokens',
@@ -3181,8 +3180,7 @@ window.__ModuleLoader__.load({
         const value = await mutate('reject', { id: task.id })
         if (value) {
           setWatchId('')
-          const discarded = value.task && value.task.discarded === true
-          setNotice({ tone: 'ok', text: discarded ? COPY.taskConfirmClosed : COPY.taskConfirmRejected })
+          setNotice({ tone: 'ok', text: COPY.taskConfirmRejected })
         }
       }
 

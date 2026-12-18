@@ -1150,9 +1150,20 @@ function startTaskInSession(store, sessionId, fields, root, agent) {
   const session = ensureTaskSession(store, sessionId)
   const previous = activeTaskOf(session)
   const now = new Date().toISOString()
+  // Active or pending work is not finished: "start" continues that task
+  // instead of pausing it and opening a second card with a new id.
   if (previous) {
-    previous.status = 'paused'
+    Object.assign(previous, fields)
+    previous.root = root
+    previous.status = 'active'
+    previous.auto = false
+    previous.pendingAt = null
+    previous.pendingReady = false
     previous.updatedAt = now
+    session.activeTaskId = previous.id
+    const memory = memoryTextFor(store, root)
+    const injected = injectTaskContext(agent, previous, memory)
+    return { task: previous, injected, reused: true }
   }
   const task = createTask(fields, root)
   session.tasks.push(task)
@@ -1222,7 +1233,12 @@ function confirmTaskInSession(store, sessionId, id, handoff) {
   return task
 }
 
-/** The user answered "还没完成": the card returns to active and stays open. */
+/**
+ * The user answered "还没完成": the card returns to active and stays open.
+ * An automatic card is promoted to a normal task instead of being discarded:
+ * unfinished work must keep its card so the next turn continues it rather than
+ * opening a new task.
+ */
 function rejectTaskInSession(store, sessionId, id) {
   const session = Object.prototype.hasOwnProperty.call(store.sessions, sessionId)
     ? store.sessions[sessionId]
@@ -1233,15 +1249,30 @@ function rejectTaskInSession(store, sessionId, id) {
   if (task.status === 'done') throw taskFailure(409, 'task-completed', 'completed tasks cannot be reopened')
   if (task.status !== 'pending') throw taskFailure(409, 'task-not-pending', 'the task is not waiting for confirmation')
   const now = new Date().toISOString()
-  // An automatic card exists only to ask "is this turn done?"; answering
-  // "还没完成" closes it instead of turning it into a real work item.
-  if (task.auto === true) {
-    const index = session.tasks.indexOf(task)
-    if (index >= 0) session.tasks.splice(index, 1)
-    if (session.activeTaskId === task.id) session.activeTaskId = null
-    return { ...task, discarded: true }
-  }
   task.status = 'active'
+  task.auto = false
+  task.pendingAt = null
+  task.pendingReady = false
+  task.updatedAt = now
+  session.activeTaskId = task.id
+  return task
+}
+
+/**
+ * A new turn started while the previous card was still waiting for an answer.
+ * Clicking nothing means "还没完成", so the same card goes back to active; do
+ * not delete it and do not open another task for the next turn.
+ */
+function reopenPendingTaskForTurn(store, sessionId) {
+  const session = Object.prototype.hasOwnProperty.call(store.sessions, sessionId)
+    ? store.sessions[sessionId]
+    : null
+  if (!session || !Array.isArray(session.tasks)) return null
+  const task = session.tasks.find((item) => item.status === 'pending' && item.pendingReady === true)
+  if (!task) return null
+  const now = new Date().toISOString()
+  task.status = 'active'
+  task.auto = false
   task.pendingAt = null
   task.pendingReady = false
   task.updatedAt = now
@@ -1319,8 +1350,9 @@ function userMessageText(event) {
  * Every finished reply becomes confirmable, even in a session that never
  * created a task card: the bar asks whether this turn's work is done. An
  * active card is what the Agent worked on, so it turns pending; without one a
- * light automatic card carries the turn and is discarded (not reopened) when
- * the user answers "还没完成".
+ * light automatic card carries the turn. Answering "还没完成" (or simply
+ * starting the next turn without an answer) keeps that same card active, so
+ * the next turn continues it instead of opening a new task.
  *
  * With「每轮自动确认完成」on, no bar is shown at all: the card this turn belongs
  * to is finalized right here (handoff summary + compaction) and its id comes
@@ -1694,7 +1726,7 @@ function taskToolDefinition(resolveRoot, scheduleCompaction) {
     action: {
       type: 'string',
       enum: ['start', 'update', 'complete', 'inject', 'memory'],
-      description: 'start：自动新建并开始一个新任务（会暂停当前活跃任务）；update：更新当前活跃任务；complete：结束当前任务（「每轮自动确认完成」打开时直接完成并触发总结压缩，默认关闭、只标记为待确认；仅在用户明确要求结束时调用）；inject：把当前任务卡与项目记忆重新注入会话（用户要求重注时）；memory：写入当前工作区的项目记忆（仅在用户明确要求时）。',
+      description: 'start：开始任务卡。会话已有进行中或待确认的任务时不会新建，只会沿用并更新当前任务；没有未完成任务时才创建新卡。update：更新当前活跃任务；complete：结束当前任务（「每轮自动确认完成」打开时直接完成并触发总结压缩，默认关闭、只标记为待确认；仅在用户明确要求结束时调用）；inject：把当前任务卡与项目记忆重新注入会话（用户要求重注时）；memory：写入当前工作区的项目记忆（仅在用户明确要求时）。',
     },
     handoff: {
       type: 'string',
@@ -1715,7 +1747,7 @@ function taskToolDefinition(resolveRoot, scheduleCompaction) {
   }
   return {
     name: 'idea_shell_task',
-    description: '管理当前会话的 idea-shell 任务卡与项目记忆。每次开始新的工作项时，必须先用 action="start" 自动创建并开始任务卡，不要要求用户手动新建；同一任务进行中用 action="update" 更新当前活跃任务的内容。只有用户在当前对话中明确要求结束任务时才用 action="complete"（默认只把任务标记为待确认；若用户打开了「每轮自动确认完成」（默认关闭），则立刻完成并触发自动总结压缩），只有用户要求重注任务卡时才用 action="inject"，只有用户明确要求把约定记入项目记忆时才用 action="memory"，不要自行调用这三个动作。若已有进行中的任务，只有确实开始新的工作项才用 start。任务的暂停/继续由用户在界面操作。',
+    description: '管理当前会话的 idea-shell 任务卡与项目记忆。已有进行中或待确认的任务时，直接 action="update" 更新这张卡，不要用 start 另开任务（start 此时也只会沿用当前任务，不会新建）；哪怕用户换了话题，也继续这张未完成的卡。只有会话里没有未完成任务时，才开始新的工作项并用 action="start" 自动创建任务卡，不要要求用户手动新建。同一任务进行中用 action="update" 更新当前活跃任务的内容。只有用户在当前对话中明确要求结束任务时才用 action="complete"（默认只把任务标记为待确认；若用户打开了「每轮自动确认完成」（默认关闭），则立刻完成并触发自动总结压缩），只有用户要求重注任务卡时才用 action="inject"，只有用户明确要求把约定记入项目记忆时才用 action="memory"，不要自行调用这三个动作。任务的暂停/继续由用户在界面操作。',
     parameters: {
       type: 'object',
       properties,
@@ -1731,6 +1763,7 @@ function taskToolDefinition(resolveRoot, scheduleCompaction) {
           title: { type: 'string' },
           updatedAt: { type: 'string' },
           path: { type: 'string' },
+          reused: { type: 'boolean' },
         },
         required: ['action', 'updatedAt'],
       },
@@ -1750,7 +1783,9 @@ function taskToolDefinition(resolveRoot, scheduleCompaction) {
         return [{
           type: 'text',
           text: value.action === 'start'
-            ? `已自动创建并开始任务卡：${value.title}（${value.id}）`
+            ? (value.reused === true
+                ? `已沿用当前未完成任务卡：${value.title}（${value.id}）`
+                : `已自动创建并开始任务卡：${value.title}（${value.id}）`)
             : `已更新任务卡：${value.title}（${value.id}）`,
         }]
       },
@@ -1785,7 +1820,10 @@ function taskToolDefinition(resolveRoot, scheduleCompaction) {
         const fields = taskFields({ ...(args && typeof args === 'object' ? args : {}), title })
         return withTaskStore((store) => {
           const started = startTaskInSession(store, sessionId, fields, resolve(root), agent)
-          return { action: 'start', id: started.task.id, title: started.task.title, updatedAt: started.task.updatedAt }
+          return {
+            action: 'start', id: started.task.id, title: started.task.title,
+            updatedAt: started.task.updatedAt, reused: started.reused === true,
+          }
         })
       }
       if (action === 'complete') {
@@ -1904,6 +1942,15 @@ export function apply(ctx, config) {
       if (event.type === 'turn/start') {
         if (turnTools.size > 500) turnTools.clear()
         turnTools.set(session.id, false)
+        const origin = session.header && session.header.origin
+        if (origin !== 'subagent') {
+          // Starting the next turn without clicking "已完成" means this task is
+          // still unfinished: reopen the same card instead of letting the next
+          // turn end create a new one.
+          withTaskStore((store) => reopenPendingTaskForTurn(store, session.id)).catch((cause) => {
+            console.warn('[idea-shell] could not reopen the pending task for the new turn:', cause)
+          })
+        }
         return
       }
       if (event.type === 'tool/call') {
